@@ -61,7 +61,7 @@ API key 不能打 `/v1/auth/*` 與 `/v1/api-keys`（回 403 `session_required`�
 
 `GET /v1/media/{sha256}` 下載（支援 `Range`、`ETag`／`If-None-Match`）；`HEAD` 取 metadata。只有上傳過該檔的帳號拿得到，其他帳號一律 404。
 
-儲存：server 把媒體加密（`r2e/1`）後才放進儲存空間。上傳與上面的下載對 agent 都沒有變：照舊傳原始檔案、照舊拿回原始檔案，不需要金鑰，也不用改任何東西。`GET /v1/media/{sha256}?transport=r2e`（回加密後的檔案）與 `POST /v1/media/keys`（回解密用的金鑰，只認 app 的 session，API key 打回 403 `session_required`）是給 iPhone app 的，agent 用不到。
+儲存：server 把媒體加密（`r2e/1`）後才放進儲存空間。上傳與上面的下載對 agent 都沒有變：照舊傳原始檔案、照舊拿回原始檔案，不需要金鑰，也不用改任何東西。`GET /v1/media/{sha256}?transport=r2e`（回加密後的檔案）與 `POST /v1/media/keys`（回解密用的金鑰，只認 app 的 session，API key 打回 403 `session_required`）是給 iPhone app 的，agent 用不到。`POST /v1/media/downloads`（手機回報它下載過哪些媒體，只認 app 的 session，API key 打回 403 `session_required`）也是給 app 的，agent 不用回報下載。
 
 配額：每人儲存 5 GiB（以每人上傳過的檔案大小總和計算），包含進行中的上傳保留；超過回 413 `quota_exceeded` 並附 `storage_used_bytes`、`storage_quota_bytes`。
 
