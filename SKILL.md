@@ -222,6 +222,7 @@ measure clip.mp3
 - `cubercard trash list`：看垃圾桶（被刪的牌組只列根，附子牌組數與卡數；單獨刪的卡列 term 與牌組），各項的 `purge_at` 是清掉的時間。
 - **`--purge` 才是真的刪**：`cards delete <id> --purge`、`decks delete <id> --purge`、`trash empty` 直接永久刪除，進度與複習紀錄一起消失，無法復原。一定要先問過使用者、得到明確同意才用；平常刪除都用預設（進垃圾桶）。
 - 同一份 manifest（同 `batch_id`）重送：卡已永久刪除就重建；卡還在垃圾桶就先永久刪掉那張（含進度）再建新卡。要的是原本的進度就用 `restore`，不要重送。cloze 刪一張 `:cN` 不影響同 note 其他卡。
+- server 會把媒體加密後再存，上傳與下載對 CLI 都照舊（傳原始檔、拿回原始檔），不用做任何事。
 - 媒體不會跟卡一起刪，server 每天 04:30（Asia/Taipei）先清掉過期的垃圾桶，再回收 24 小時以上沒有任何卡引用的媒體並釋放配額（垃圾桶裡的卡仍算引用）。回收後要再用就讓 `cubercard create` 重新上傳（`media/check` 會列為 missing）。
 
 ## 出錯怎麼讀
@@ -245,6 +246,7 @@ CLI 原文印出 server 的 `error` 代碼與 `detail`，部分錯誤另附欄�
 | `concurrent_write`（409） | 有另一個請求同時在建同一批；重跑 |
 | `version_conflict`（409） | 讀完之後被手機改過；重新讀再決定 |
 | `retry_upload`（503） | 相同媒體仍在上傳、保留逾期或物件剛被回收；CLI 對同本文媒體 PUT 最多短期重試 5 次，仍失敗才重跑 `create` |
+| `r2e_unavailable`（503） | server 的媒體加密設定有問題，不是檔案的問題；停下回報使用者，修好後重跑同一個 `create`（已上傳的不會重傳） |
 | `too_many_cards`、`payload_too_large`（413） | 一般由 CLI 自動切批；單張卡太大就縮短文字，單檔超過 20 MB 就壓縮 |
 | `quota_exceeded`（413） | 儲存配額用完，附用量；停下回報使用者 |
 | `rate_limited`（429） | 每分鐘 300 次的限制 CLI 會自動等；每日 2,000 檔媒體上限用完就隔天再跑 |

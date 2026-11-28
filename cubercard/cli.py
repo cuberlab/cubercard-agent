@@ -242,7 +242,13 @@ def upload_media(client: Client, files: dict[str, mf.MediaFile], remote: set[str
     uploaded = 0
     for sha in sorted(missing):
         f = files[sha]
-        res = client.put_media(sha, f.path, f.mime)
+        try:
+            res = client.put_media(sha, f.path, f.mime)
+        except ApiError as error:
+            if error.code == "r2e_unavailable":
+                print("the server cannot store media right now (its media encryption key is not set up); "
+                      "this is not a problem with your file: report it, then rerun the same command", file=sys.stderr)
+            raise
         uploaded += 1
         print(f"uploaded {f.path.name} {sha[:12]} {res.get('size')} bytes ({res.get('status')})")
     return uploaded, len(shas) - len(missing)

@@ -1,4 +1,5 @@
 """CLI behaviour against a mocked server (httpx.MockTransport)."""
+import hashlib
 import json
 from typing import Any, cast
 
@@ -6,6 +7,7 @@ import httpx
 import pytest
 
 from cubercard import api, cli
+from cubercard import manifest as mf
 
 
 @pytest.fixture
@@ -440,6 +442,27 @@ def test_create_explains_a_deck_in_the_trash(server, tmp_path, capsys):
     server(handler)
     assert cli.main(["create", "--manifest", str(folder / "manifest.json")]) == 1
     assert "probably in the trash" in capsys.readouterr().err
+
+
+def test_media_r2e_unavailable_is_not_retried(server, monkeypatch, tmp_path, capsys):
+    """503 r2e_unavailable is a server setup problem, not a busy upload: one PUT, then a hint."""
+    monkeypatch.setattr(api.time, "sleep", lambda s: pytest.fail("must not wait"))
+    media = tmp_path / "a.mp3"
+    media.write_bytes(b"bytes")
+    sha = hashlib.sha256(b"bytes").hexdigest()
+
+    def handler(request):
+        if request.url.path == "/v1/media/check":
+            return httpx.Response(200, json={"present": [], "missing": [sha]})
+        return httpx.Response(503, headers={"Retry-After": "60"}, json={"error": "r2e_unavailable", "detail": "media encryption key is not configured"})
+    calls = server(handler)
+    client = cli.Client("http://test.invalid", "ck_live_test")
+    with pytest.raises(api.ApiError) as raised:
+        cli.upload_media(client, {sha: mf.MediaFile(path=media, sha256=sha, size=5, mime="audio/mpeg")}, set())
+    assert raised.value.code == "r2e_unavailable"
+    assert [r.method for r in calls] == ["POST", "PUT"]
+    assert "encryption key is not set up" in capsys.readouterr().err
+    client.close()
 
 
 def test_media_retry_upload_replays_only_identical_put(server, monkeypatch, tmp_path):

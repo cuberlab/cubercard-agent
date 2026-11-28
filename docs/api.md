@@ -61,6 +61,8 @@ API key 不能打 `/v1/auth/*` 與 `/v1/api-keys`（回 403 `session_required`�
 
 `GET /v1/media/{sha256}` 下載（支援 `Range`、`ETag`／`If-None-Match`）；`HEAD` 取 metadata。只有上傳過該檔的帳號拿得到，其他帳號一律 404。
 
+儲存：server 把媒體加密（`r2e/1`）後才放進儲存空間。上傳與上面的下載對 agent 都沒有變：照舊傳原始檔案、照舊拿回原始檔案，不需要金鑰，也不用改任何東西。`GET /v1/media/{sha256}?transport=r2e`（回加密後的檔案）與 `POST /v1/media/keys`（回解密用的金鑰，只認 app 的 session，API key 打回 403 `session_required`）是給 iPhone app 的，agent 用不到。
+
 配額：每人儲存 5 GiB（以每人上傳過的檔案大小總和計算），包含進行中的上傳保留；超過回 413 `quota_exceeded` 並附 `storage_used_bytes`、`storage_quota_bytes`。
 
 回收：媒體不跟卡一起刪。server 每天 04:30（Asia/Taipei，UTC 20:30）先清掉垃圾桶裡過期的卡與牌組，再回收「這個帳號已沒有任何卡引用、且上傳超過 24 小時」的檔案並釋放配額（垃圾桶裡的卡仍算引用）；`DELETE`／`PATCH /v1/cards/{id}` 結束時也會對你的帳號順手跑一次。所以先上傳、24 小時內送 batch 不會被收走；回收後要再用就重新上傳（`media/check` 會列為 `missing`）。同一份檔案別的帳號也有時，只扣你的那份。同一 sha256 的上傳者尚未結束、10 分鐘保留逾期，或共用檔案在驗證期間被回收時回 503 `retry_upload`。CLI 只對相同本文的媒體 PUT 依短期 `Retry-After` 有界重試，其他寫入不自動重送。
@@ -204,11 +206,13 @@ API key 不能打 `/v1/auth/*` 與 `/v1/api-keys`（回 403 `session_required`�
 | 409 | `content_conflict` | 既有 `external_key` 內容不同，附 `external_keys`；整批沒寫 | 確認是要改既有卡（`PATCH`）還是 key 取錯 |
 | 409 | `id_collision`、`concurrent_write` | 導出 ID 碰撞；或同時有另一個請求建同一批卡 | `concurrent_write` 重跑同一批即可；`id_collision` 回報 |
 | 409 | `version_conflict` | 狀態或卡面在你讀取後被改過，附目前 `state`／`card` | 重新讀再決定 |
+| 400、409 | `invalid_transport`、`not_encrypted` | 只會出現在 app 用的 `?transport=r2e` 下載 | agent 下載不帶 `transport` |
 | 411 | `length_required` | 上傳沒帶 Content-Length | 帶上 |
 | 413 | `too_many_cards`、`payload_too_large`、`quota_exceeded` | 一批超過 500 張、本文超過 2 MB、單檔超過 20 MB，或儲存配額用完 | 切批；壓縮媒體；配額用完找管理者 |
 | 415 | `unsupported_media_type` | Content-Type 不是 audio／video／image | 修 Content-Type |
 | 429 | `rate_limited` | 超過每分鐘 300 次或每日 2,000 檔 | 等 `Retry-After` 秒數 |
 | 500 | `internal` | server 錯誤 | 原文回報 |
 | 503 | `retry_upload` | 同一媒體正在上傳、配額保留逾期，或共用物件在驗證期間被回收 | 依 `Retry-After` 重傳同一個檔；CLI 最多重試 5 次 |
+| 503 | `r2e_unavailable` | server 的媒體加密金鑰沒設好，暫時收不了媒體；不是檔案的問題 | 回報管理者，修好後重跑同一個指令；CLI 不自動重試 |
 
 牌組搬移與匯入會在寫入交易內重新檢查目的牌組；目的已刪除時回 `unknown_deck`，牌組樹在同時搬移形成循環或超過深度時回 `invalid_parent`，先重讀牌組樹再決定。`card_delete`／`card_restore` 以事件 id 去重後才改資料，事件 id 不決定操作先後；同 id 重送不會再次刪除或還原。匯入遇到已搬入的卡片會回其實際 `note_id`。媒體上傳的暫存保留以帳號與 SHA-256 為單位；不同帳號共用內容雜湊不會互相擋住，內容仍須通過雜湊驗證。
