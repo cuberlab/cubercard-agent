@@ -136,6 +136,8 @@ cubercard create --manifest french-import/manifest.json
 - 每張卡的 revlog 變成 `history[]`，並用 FSRS-5（與 app 相同參數）重播出 `state`；新卡維持新卡，順序沿用 Anki；Anki 暫停的卡匯入後也是暫停。
 - 媒體解到 `--out/media/`（所有 manifest 共用）。輸出前先印每種 note type 的欄位對應預覽、卡數與牌組樹；`--preview` 只印不寫。
 - 不支援格式、空檔或解壓後超過 20 MiB 的媒體在輸出前略過，列入 `missing media (dropped)` 與警告；其餘卡片與有效媒體照常轉換。
+- 只讀 stored 和 deflate 壓縮的 zip 項目（Anki 匯出用的就是這兩種）；bzip2、LZMA 的媒體當不支援略過，collection 是這兩種就整份拒絕。檢查媒體最多解壓 8 GiB，超過就停止轉換。
+- cloze 編號只收 1–99、cloze 文字最多 10,000 字（與 server 相同）：超出的編號或整個 note 略過並列入警告。
 - `--mapping` 指定欄位對應，格式見 [examples/mapping.json](examples/mapping.json)：每個 note type 可設 `term`、`definition`、`context`（欄位名）、`kind`、`lang`、`source`、`blocks`（欄位 → `title`／`text`／`translation`／`quote`／`source`／`skip`）、`front`／`back`（欄位清單）或 `templates`（依模板名稱或 ord 分別設 `front`／`back`）、`skip`。
 - 不做音量正規化；做法見 SKILL.md「音量」。
 

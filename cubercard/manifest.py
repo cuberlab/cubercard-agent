@@ -24,6 +24,8 @@ MAX_BATCH_CARDS = 500
 MAX_BATCH_BYTES = 1_900_000
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 MAX_BLOCKS = 50
+MAX_CLOZE_INDEX = 99
+MAX_TEXT_CHARS = 10_000  # per text field, counted in UTF-16 units like the server
 KINDS = ("basic", "sentence", "text_recall", "alphabet", "cloze")
 DIRECTIONS = ("listen", "read", "speak", "write")
 QUEUES = ("new", "learning", "review", "relearning")
@@ -133,14 +135,25 @@ def _cloze_matches(text: str):
         pos += len(line) + 1
 
 
+def utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _cloze_number(digits: str) -> int:
+    """Every number above MAX_CLOZE_INDEX is as invalid as the next; long ones become MAX_CLOZE_INDEX + 1
+    instead of going through int() (past 4300 digits int() raises)."""
+    digits = digits.lstrip("0") or "0"
+    return int(digits) if len(digits) <= 3 else MAX_CLOZE_INDEX + 1
+
+
 def cloze_indexes(text: str) -> list[int]:
-    return sorted({int(m.group(1)) for m in _cloze_matches(text)})
+    return sorted({_cloze_number(m.group(1)) for m in _cloze_matches(text)})
 
 
 def cloze_answers(text: str, index: int) -> tuple[list[str], list[str]]:
     answers, hints = [], []
     for m in _cloze_matches(text):
-        if int(m.group(1)) == index:
+        if _cloze_number(m.group(1)) == index:
             answers.append(m.group(2))
             if m.group(3):
                 hints.append(m.group(3))
@@ -188,9 +201,14 @@ def expand_cloze_notes(cards: list[Any]) -> list[Any]:
             raise ManifestError(f"{key}: cloze note needs a cloze block on the front")
         if len(texts) != 1:
             raise ManifestError(f"{key}: back cloze block must repeat the front cloze text")
+        # Every card repeats the whole text: check the limits before expanding, not after.
+        if utf16_len(front_text) > MAX_TEXT_CHARS:
+            raise ManifestError(f"{key}: cloze text is longer than {MAX_TEXT_CHARS} characters")
         indexes = cloze_indexes(front_text)
         if not indexes:
             raise ManifestError(f"{key}: cloze text has no {{{{cN::…}}}} deletion")
+        if indexes[0] < 1 or indexes[-1] > MAX_CLOZE_INDEX:
+            raise ManifestError(f"{key}: cloze numbers must be 1–{MAX_CLOZE_INDEX}")
         for n in indexes:
             card = copy.deepcopy(raw)
             card["external_key"] = f"{key}:c{n}"
@@ -315,8 +333,8 @@ def _blocks(raw: Any, label: str, ctx: _Ctx) -> tuple[list[dict], list[tuple[str
             allow(("type", "text", "index", "lang", "rtl"))
             text = _nonempty(b.get("text"), f"{where}.text")
             index: Any = b.get("index")
-            if not _is_int(index) or not 1 <= index <= 99:
-                raise ManifestError(f"{where}: cloze index must be an integer 1–99")
+            if not _is_int(index) or not 1 <= index <= MAX_CLOZE_INDEX:
+                raise ManifestError(f"{where}: cloze index must be an integer 1–{MAX_CLOZE_INDEX}")
             if index not in cloze_indexes(text):
                 raise ManifestError(f"{where}: cloze text has no {{{{c{index}::…}}}} deletion")
             lang_rtl()

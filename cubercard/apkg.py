@@ -24,8 +24,8 @@ import zstandard
 
 from . import fsrs
 from .api import CliError
-from .manifest import (DECKS_FILE, KINDS, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, TEXT_TYPES,
-                       ManifestError, cloze_answers, cloze_indexes, cloze_plain, mime_for)
+from .manifest import (DECKS_FILE, KINDS, MAX_CLOZE_INDEX, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, MAX_TEXT_CHARS, TEXT_TYPES,
+                       ManifestError, cloze_answers, cloze_indexes, cloze_plain, mime_for, utf16_len)
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 COLLECTIONS = ("collection.anki21b", "collection.anki21", "collection.anki2")
@@ -50,6 +50,8 @@ MAX_COLLECTION_BYTES = 1 << 30  # 1 GiB uncompressed collection database
 MAX_MEDIA_INDEX_BYTES = 64 << 20  # 64 MiB uncompressed ``media`` index
 MAX_MEDIA_FILE_BYTES = 256 << 20  # 256 MiB per uncompressed media file
 MAX_TOTAL_MEDIA_BYTES = 4 << 30  # 4 GiB of media written by one conversion
+MAX_MEDIA_CHECK_BYTES = 8 << 30  # bytes the media check before writing may decode, rejected files included
+ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)  # bzip2/lzma decode a whole read with no output cap
 # Hard cap on Anki deck nesting (the server allows MAX_DECK_DEPTH; deeper trees only warn up to here).
 MAX_APKG_DECK_DEPTH = 32
 MAX_VARINT_BYTES = 10
@@ -57,6 +59,17 @@ MAX_VARINT_BYTES = 10
 
 class ApkgError(CliError):
     pass
+
+
+class DecodeBudget:
+    """Bytes one conversion may still decode; running out stops the whole conversion, not one media file."""
+    def __init__(self, left: int):
+        self.left = left
+
+    def charge(self, n: int) -> None:
+        self.left -= n
+        if self.left < 0:
+            raise CliError(f"media in this .apkg decodes to more than {MAX_MEDIA_CHECK_BYTES} bytes; refusing to go on")
 
 
 @dataclass
@@ -129,7 +142,7 @@ def _too_large(what: str, limit: int) -> ApkgError:
     return ApkgError(f"{what} is larger than {limit} bytes uncompressed; refusing to expand it")
 
 
-def _maybe_zstd(data: bytes, limit: int, what: str) -> bytes:
+def _maybe_zstd(data: bytes, limit: int, what: str, budget: DecodeBudget | None = None) -> bytes:
     if data[:4] != ZSTD_MAGIC:
         if len(data) > limit:
             raise _too_large(what, limit)
@@ -141,23 +154,29 @@ def _maybe_zstd(data: bytes, limit: int, what: str) -> bytes:
         if not chunk:
             return b"".join(chunks)
         total += len(chunk)
+        if budget:
+            budget.charge(len(chunk))
         if total > limit:
             raise _too_large(what, limit)
         chunks.append(chunk)
 
 
-def _read_member(zf: zipfile.ZipFile, member: str, limit: int, what: str) -> bytes:
+def _read_member(zf: zipfile.ZipFile, member: str, limit: int, what: str, budget: DecodeBudget | None = None) -> bytes:
     """Read one zip member (zstd-decoded if needed), never holding more than ``limit`` + 1 bytes of output.
     The raw member may be a zstd frame, which can be slightly larger than its content (ZSTD_compressBound)."""
     raw_limit = limit + (limit >> 8) + 1024
     info = zf.getinfo(member)
+    if info.compress_type not in ZIP_METHODS:
+        raise ApkgError(f"{what} uses zip compression method {info.compress_type}; only stored and deflate are read")
     if info.file_size > raw_limit:
         raise _too_large(what, limit)
     with zf.open(info) as fh:
         data = fh.read(raw_limit + 1)
+    if budget:
+        budget.charge(len(data))
     if len(data) > raw_limit:
         raise _too_large(what, limit)
-    return _maybe_zstd(data, limit, what)
+    return _maybe_zstd(data, limit, what, budget)
 
 
 # ---------------------------------------------------------------- reading
@@ -535,18 +554,29 @@ class Converter:
         self.missing_media: set[str] = set()
         self.warnings: list[str] = []
         self.home: dict[str, int | None] = {}  # external_key -> Anki deck id the card lives in
+        self.checked: dict[str, str | None] = {}  # zip member -> why unusable (None = ok); names can share a member
+        self.budget = DecodeBudget(MAX_MEDIA_CHECK_BYTES)
+
+    def _check_member(self, member: str, name: str) -> str | None:
+        try:
+            empty = not _read_member(self.col.zip, member, MAX_MEDIA_BYTES, f"media file {name}", self.budget)
+        except (ApkgError, KeyError, zipfile.BadZipFile, zstandard.ZstdError) as error:
+            return str(error)
+        return f"media file {name} is empty" if empty else None
 
     def _media_block(self, kind: str, name: str, autoplay: bool | None = None) -> dict | None:
         if name in self.missing_media or "/" in name or "\\" in name or name.startswith(".") or name not in self.col.media:
             self.missing_media.add(name)
             return None
         if name not in self.used_media:
+            member = self.col.media[name]
             try:
                 mime_for(name)
-                data = _read_member(self.col.zip, self.col.media[name], MAX_MEDIA_BYTES, f"media file {name}")
-                if not data:
-                    raise ApkgError(f"media file {name} is empty")
-            except (ManifestError, ApkgError, KeyError, zipfile.BadZipFile, zstandard.ZstdError) as error:
+                if member not in self.checked:
+                    self.checked[member] = self._check_member(member, name)
+                if self.checked[member]:
+                    raise ApkgError(self.checked[member])
+            except (ManifestError, ApkgError) as error:
                 self.missing_media.add(name)
                 self.warnings.append(f"dropped media {name}: {error}")
                 return None
@@ -652,7 +682,13 @@ class Converter:
         # The API's cloze syntax is single-line inside each deletion. Preserve
         # the answer/hint and line breaks outside deletions instead of losing cards.
         text = re.sub(r"\{\{c\d+::[^{}]*\}\}", lambda match: " ".join(match[0].splitlines()), text)
+        if utf16_len(text) > MAX_TEXT_CHARS:
+            self.warnings.append(f"anki:{note['id']}: cloze text is longer than {MAX_TEXT_CHARS} characters; skipped")
+            return []
         indexes = cloze_indexes(text)
+        if any(not 1 <= n <= MAX_CLOZE_INDEX for n in indexes):
+            self.warnings.append(f"anki:{note['id']}: cloze numbers outside 1–{MAX_CLOZE_INDEX} skipped")
+            indexes = [n for n in indexes if 1 <= n <= MAX_CLOZE_INDEX]
         if not indexes:
             self.warnings.append(f"anki:{note['id']}: cloze note has no {{{{cN::}}}} in {name!r}; skipped")
         by_ord = {c["ord"]: c for c in anki_cards}
