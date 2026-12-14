@@ -1,5 +1,6 @@
 """Bounds on hostile .apkg input: zip methods, shared media decode work, cloze expansion, printed names."""
 import zipfile
+import zlib
 
 import pytest
 import zstandard
@@ -70,6 +71,40 @@ def test_media_check_stops_at_the_shared_decode_budget(tmp_path, monkeypatch, ba
         with pytest.raises(CliError, match="decodes to more than"):
             apkg.convert(path, "french", tmp_path / "out", write=write)
     assert not (tmp_path / "out").exists()
+
+
+def test_member_is_not_inflated_past_its_declared_size(tmp_path, monkeypatch):
+    path = fx.build(tmp_path)
+    entries = _entries(path)
+    entries["0"] = bytes(8 << 20)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for member, body in entries.items():
+            archive.writestr(member, body)
+        # The central directory is written on close from these fields: the 8 MiB member now declares 1 byte.
+        declared = archive.getinfo("0")
+        declared.file_size, declared.CRC = 1, zlib.crc32(b"\0")
+    inflated = []
+    real = zlib.decompressobj
+
+    class Counting:
+        def __init__(self, *args):
+            self.inner = real(*args)
+
+        def decompress(self, *args):
+            data = self.inner.decompress(*args)
+            inflated.append(len(data))
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    monkeypatch.setattr(zlib, "decompressobj", Counting)
+    out = tmp_path / "out"
+    report = apkg.convert(path, "french", out)
+    assert report["media"] == ["bonjour.mp3", "map.png"]
+    assert (out / "media" / "bonjour.mp3").read_bytes() == b"\0"
+    # The check and the write each read the member once; neither may inflate the 8 MiB behind the 1 byte it declares.
+    assert sum(inflated) < (1 << 20)
 
 
 def test_skipped_cloze_does_not_spend_media_budget(tmp_path, monkeypatch):

@@ -171,11 +171,9 @@ def _read_member(zf: zipfile.ZipFile, member: str, limit: int, what: str, budget
     with zf.open(info) as fh:
         if budget:
             budget.charge(info.file_size)  # A read can decompress the member and fail its CRC check.
-        data = fh.read(raw_limit + 1)
-    if budget and len(data) > info.file_size:
-        budget.charge(len(data) - info.file_size)
-    if len(data) > raw_limit:
-        raise _too_large(what, limit)
+        # Ask for no more than the member declares: zipfile inflates as much as a read asks for and only then
+        # cuts the result to file_size, so a larger read decodes bytes that no size check or budget sees.
+        data = fh.read(info.file_size)
     return _maybe_zstd(data, limit, what, budget)
 
 
