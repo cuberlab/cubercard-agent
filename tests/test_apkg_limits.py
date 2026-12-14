@@ -21,6 +21,17 @@ def _entries(path):
         return {item.filename: source.read(item) for item in source.infolist()}
 
 
+def _fail_member_read(monkeypatch, member):
+    read = zipfile.ZipExtFile.read
+
+    def read_member(fh, size=-1):
+        if fh.name == member:
+            raise zlib.error("invalid deflate data")
+        return read(fh, size)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", read_member)
+
+
 def _aliased(tmp_path, monkeypatch, count):
     """A schema-18 .apkg whose media index gives ``count`` names to the one zip member ``0``."""
     names = [f"a{i}.mp3" for i in range(count)]
@@ -71,6 +82,54 @@ def test_media_check_stops_at_the_shared_decode_budget(tmp_path, monkeypatch, ba
         with pytest.raises(CliError, match="decodes to more than"):
             apkg.convert(path, "french", tmp_path / "out", write=write)
     assert not (tmp_path / "out").exists()
+
+
+def test_deflate_error_drops_only_the_bad_media(tmp_path, monkeypatch):
+    path = fx.build(tmp_path)
+    _fail_member_read(monkeypatch, "0")
+    out = tmp_path / "out"
+    report = apkg.convert(path, "french", out)
+    assert report["missing_media"] == ["bonjour.mp3"]
+    assert any("cannot decode media file bonjour.mp3: invalid deflate data" in w for w in report["warnings"])
+    assert (out / "manifest.json").is_file()
+    assert (out / "media" / "map.png").read_bytes() == fx.IMAGE
+    assert not (out / "media" / "bonjour.mp3").exists()
+    assert len(mf.prepare(report["manifest"], out).cards) == 3
+
+
+@pytest.mark.parametrize(("member", "label"), [("collection.anki2", "collection.anki2"), ("media", "media index")])
+def test_deflate_error_in_required_member_fails_before_writing(tmp_path, monkeypatch, capsys, member, label):
+    path = fx.build(tmp_path)
+    _fail_member_read(monkeypatch, member)
+    out = tmp_path / "out"
+    assert cli.main(["apkg-to-manifest", str(path), "--deck", "french", "--out", str(out)]) == 2
+    assert f"{label}: invalid deflate data" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_empty_basic_front_does_not_spend_back_media_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(fx, "BASIC_FRONT", "[sound:missing.mp3]")
+    monkeypatch.setattr(fx, "BASIC_BACK", "[sound:bonjour.mp3]")
+    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", len(fx.IMAGE))
+    out = tmp_path / "out"
+    report = apkg.convert(fx.build(tmp_path), "french", out)
+    assert any("front is empty after conversion; skipped" in w for w in report["warnings"])
+    assert report["missing_media"] == ["missing.mp3"]
+    assert report["media"] == ["map.png"]
+    assert (out / "media" / "map.png").read_bytes() == fx.IMAGE
+
+
+def test_empty_basic_back_does_not_write_unused_front_media(tmp_path, monkeypatch):
+    monkeypatch.setattr(fx, "BASIC_TMPL", ("Card 1", "{{Front}}", "{{Back}}"))
+    monkeypatch.setattr(fx, "BASIC_FRONT", fx.BASIC_FRONT + '<img src="map.png">')
+    monkeypatch.setattr(fx, "BASIC_BACK", "")
+    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", len(fx.AUDIO) + len(fx.IMAGE))
+    out = tmp_path / "out"
+    report = apkg.convert(fx.build(tmp_path), "french", out)
+    assert any("back is empty after conversion; skipped" in w for w in report["warnings"])
+    assert report["media"] == ["map.png"]
+    assert (out / "media" / "map.png").read_bytes() == fx.IMAGE
+    assert not (out / "media" / "bonjour.mp3").exists()
 
 
 def test_member_is_not_inflated_past_its_declared_size(tmp_path, monkeypatch):

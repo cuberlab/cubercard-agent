@@ -162,7 +162,7 @@ measure clip.mp3
 
 ## Cloze
 
-語法沿用 Anki：`{{c1::答案}}`、`{{c1::答案::提示}}`。同一句可以有 c1、c2…，每個編號是一張卡；同編號出現多次就一起挖空。
+語法沿用 Anki 的 `{{c1::答案}}`、`{{c1::答案::提示}}`。編號限 1–99，每個不同的編號一張卡，同編號出現多次就一起挖空。整段 cloze `text`（含標記）最多 10,000 個 UTF-16 單位。自動展開 manifest 時，任一編號或文字長度超限都會使本機驗證失敗。
 
 最簡單的寫法是一個 note：`kind: "cloze"`，front 放一個不帶 `index` 的 cloze block，back 放同一個 block 再加補充。CLI 會展開成每個編號一張卡，`external_key` 自動加 `:c1`、`:c2`，`term` 預設為該編號的答案、`definition` 預設為提示（沒有就用答案）、`context` 預設為填好答案的整句：
 
@@ -181,7 +181,7 @@ measure clip.mp3
 3. 對應不對就寫 mapping（格式見 [examples/mapping.json](examples/mapping.json)：`term`／`definition`／`context` 欄位、`blocks` 欄位型態或 `skip`、`front`／`back`、`lang`、`kind`），用 `--mapping` 再預覽。
 4. 確認後輸出：`cubercard apkg-to-manifest French.apkg --out french-import --mapping mapping.json`。會寫出：
    - `decks.json`：Anki 的 `A::B::C` 拆成三個牌組，由上到下 `[{"id", "name", "parent"}]`。
-   - 每個有卡的 Anki 牌組一份 manifest（只有一個牌組時是 `manifest.json`，多個時是 `manifest-<deck id>.json`），`deck_id` 是卡實際所在的那個牌組。
+   - 每個有可匯入卡片的 Anki 牌組一份 manifest（只有一個牌組時是 `manifest.json`，多個時是 `manifest-<deck id>.json`），`deck_id` 是卡實際所在的那個牌組。
    - `media/`：所有 manifest 共用。
 5. 媒體需要統一音量時照「音量」一節處理後覆蓋原檔（CLI 會重新算 hash）。
 6. 每份 manifest 各跑一次 `cubercard create --manifest french-import/<manifest> --dry-run`，再正式 `create`。`create` 會**先依 manifest 旁的 `decks.json` 建缺的牌組，再建卡**：已存在的牌組跳過；名字或上層和 server 不同只印 `warning:`、不會改（照使用者意思用 `decks rename`／`decks move` 自己改）。第二份以後的 manifest 牌組都已存在，只建卡。
@@ -196,6 +196,7 @@ measure clip.mp3
 - 每張 Anki 卡的作答紀錄會變成 `history`（`source: import`），進度用 FSRS-5（與 app 相同參數）重播 revlog 得到，不是沿用 Anki 的間隔，所以到期日可能與 Anki 略有不同。Anki 裡「忘記／重設」之前的作答仍保留在 history，但不影響狀態。
 - Anki 的新卡保持新卡、順序照舊；Anki 暫停的卡匯入後也是暫停。
 - 粗體、顏色、表格會變純文字；`[sound:]` → audio（影片副檔名 → video）、`<img>` → image。
+- 匯入 `.apkg` 時，cloze 編號超限會略過該編號，其餘有效編號仍會展開。文字超限或沒有有效編號時會略過整筆 note。核對預覽的警告和 `missing media (dropped)`。整份沒有可匯入的卡片時，CLI 會在寫檔前停止，輸出目錄中的舊 manifest 不代表本次結果。
 - 同一版本轉檔器、相同 mapping 與目標牌組產生的 manifest 可冪等重送（`batch_id` 預設由檔案 hash 導出；指定 `--deck` 時也包含目標牌組）。重新匯出更新過的 .apkg 時，內容沒變的卡回 `existing`，內容改過的卡會 `content_conflict`：先確認差異，再用 `cards update` 改，或在 mapping 用 `skip` 排除。
 - 轉檔器升級後重新轉檔可能改變卡面；0.2.2 的輸入答案與 cloze 正反面修正就是如此。重試未完成匯入時沿用原 manifest；要採用新卡面時先比對，再用 `cards update` 修改指定卡片，不能另造 key 繞過衝突。
 - 已存在的卡不會被新的 history／state 覆蓋。

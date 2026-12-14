@@ -15,6 +15,7 @@ import json
 import re
 import sqlite3
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -161,20 +162,18 @@ def _maybe_zstd(data: bytes, limit: int, what: str, budget: DecodeBudget | None 
 
 
 def _read_member(zf: zipfile.ZipFile, member: str, limit: int, what: str, budget: DecodeBudget | None = None) -> bytes:
-    """Read at most ``limit`` + 1 bytes of output, allowing zstd frame overhead inside the zip."""
-    raw_limit = limit + (limit >> 8) + 1024
     info = zf.getinfo(member)
     if info.compress_type not in ZIP_METHODS:
         raise ApkgError(f"{what} uses zip compression method {info.compress_type}; only stored and deflate are read")
-    if info.file_size > raw_limit:
+    if info.file_size > limit + (limit >> 8) + 1024:  # Allow zstd frame overhead inside the zip.
         raise _too_large(what, limit)
-    with zf.open(info) as fh:
-        if budget:
-            budget.charge(info.file_size)  # A read can decompress the member and fail its CRC check.
-        # Ask for no more than the member declares: zipfile inflates as much as a read asks for and only then
-        # cuts the result to file_size, so a larger read decodes bytes that no size check or budget sees.
-        data = fh.read(info.file_size)
-    return _maybe_zstd(data, limit, what, budget)
+    try:
+        with zf.open(info) as fh:
+            if budget:
+                budget.charge(info.file_size)  # A read can decompress the member and fail its CRC check.
+            return _maybe_zstd(fh.read(info.file_size), limit, what, budget)  # zipfile truncates after inflating.
+    except (zlib.error, zipfile.BadZipFile, zstandard.ZstdError, EOFError) as error:
+        raise ApkgError(f"cannot decode {what}: {error}") from error
 
 
 # ---------------------------------------------------------------- reading
@@ -558,7 +557,7 @@ class Converter:
     def _check_member(self, member: str, name: str) -> str | None:
         try:
             empty = not _read_member(self.col.zip, member, MAX_MEDIA_BYTES, f"media file {name}", self.budget)
-        except (ApkgError, KeyError, zipfile.BadZipFile, zstandard.ZstdError) as error:
+        except (ApkgError, KeyError) as error:
             return str(error)
         return f"media file {name} is empty" if empty else None
 
@@ -654,11 +653,14 @@ class Converter:
     def _basic(self, plan: TypePlan, note: dict, anki_cards: list[dict]) -> list:
         out = []
         for card in anki_cards:
+            media_count = len(self.used_media)
             front_names, back_names = plan.faces.get(card["ord"], (plan.nt.fields[:1], plan.nt.fields[1:]))
             front = self.field_blocks(plan, note, front_names)
-            back = drop_front_repeats(self.field_blocks(plan, note, back_names, repeat=set(front_names)), front)
+            back = drop_front_repeats(self.field_blocks(plan, note, back_names, repeat=set(front_names)), front) if front else []
             key = f"anki:{note['id']}:{card['ord']}"
             if not front or not back:
+                while len(self.used_media) > media_count:
+                    self.used_media.popitem()
                 self.warnings.append(f"{key}: {'front' if not front else 'back'} is empty after conversion; skipped")
                 continue
             term = self.field_text(plan, note, plan.term) or "(empty)"

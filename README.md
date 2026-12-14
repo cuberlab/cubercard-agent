@@ -32,6 +32,8 @@ key 存在 `~/.config/cubercard/credentials`（權限 600，有設 `XDG_CONFIG_H
 
 每個指令都有 `--help`。server 回錯誤時，CLI 原文印出 `error` 代碼與 `detail`，結束碼 1；本機檔案或參數錯誤結束碼 2。
 
+匯入預覽、牌組與媒體名稱的文字顯示，以及本機錯誤訊息，會把控制字元、換行和雙向文字控制符號顯示為 `\uXXXX`。例如名稱中的換行會顯示為 `\u000a`。檔名、API 傳值和 `--json` 的資料保留原值。
+
 ### `auth`：存 key
 
 ```sh
@@ -73,6 +75,7 @@ cubercard create --manifest batch.json --media-dir clips/
 ```
 
 - 先在本機驗證整份 manifest（規則見 [docs/api.md](docs/api.md) 與 [SKILL.md](SKILL.md)）。
+- cloze 的 `text` 最多 10,000 個 UTF-16 單位，建卡和改卡都會檢查。省略 `index` 時，CLI 在展開前檢查所有挖空編號，只要有一個超出 1–99 就拒絕整份 manifest。自行展開時，每張卡的 `index` 必須在 1–99 內且對應到文字中的挖空。
 - 媒體 block 寫 `filename`（相對 `--media-dir`，預設 manifest 所在目錄）；CLI 算 SHA-256，`POST /v1/media/check` 只上傳缺的，送給 server 的 block 只帶 `sha256`。
 - 超過 500 張（或單批超過約 1.9 MB）自動切成 `<batch_id>:part001`、`part002`…依序送；某批失敗就停下並印出是哪一批，前面的批次已寫入，修好後整份重跑即可（已寫入的批次會 replay）。
 - 每張卡印 `created` 或 `existing`。同一份 manifest 重跑不會重複建卡。
@@ -127,17 +130,17 @@ cubercard create --manifest french-import/manifest.json
 ```
 
 - Anki 的牌組樹變成 `--out/decks.json`：`A::B::C` 拆成三個牌組，由上到下 `[{"id", "name", "parent"}]`，`name` 只存最後一段。Anki 有 deck id 的牌組用 `anki-<deck id>`，Anki 沒有紀錄的中間層用 `anki-path-<完整路徑 A::B 的 SHA-256 前 12 hex>`。
-- 每個有卡的 Anki 牌組輸出一份 manifest，`deck_id` 是卡所在的牌組：只有一個時寫 `manifest.json`，多個時寫 `manifest-<deck id>.json`（`batch_id` 加上 `:<deck id>`）。`create` 會先依旁邊的 `decks.json` 建牌組。篩選牌組裡的卡算回原本的牌組。
+- 每個有可匯入卡片的 Anki 牌組輸出一份 manifest，`deck_id` 是卡所在的牌組。只有一個時寫 `manifest.json`，多個時寫 `manifest-<deck id>.json`（`batch_id` 加上 `:<deck id>`）。`create` 會先依旁邊的 `decks.json` 建牌組。篩選牌組裡的卡算回原本的牌組。
 - `--deck <id>`：全部卡放進這個既有牌組，只寫一份 `manifest.json`、不寫 `decks.json`；輸出目錄若已有 `decks.json` 會在寫入前拒絕，改用新的 `--out`。預設 `batch_id` 包含目標牌組，同檔同牌組重跑仍冪等，明確指定的 `--batch-id` 保持原值。
 - 重新送出原本的 manifest 可安全重試。升級轉檔器或修改 mapping 後重新轉同一份 `.apkg`，卡面可能改變；0.2.2 修正的輸入答案與 cloze 正反面會出現這種差異。既有卡的不同內容仍回 `content_conflict`，保留進度；先比對差異，再用 `cards update` 修改指定卡片。
 - 讀 `.apkg` 內的 `collection.anki21b`（新版 zstd 格式）、`collection.anki21` 或 `collection.anki2`。
 - 每個欄位變成文字 block：預設第一個欄位當 `term`／`title`、第二個當 `definition`／`translation`、其餘 `text`；正反面依卡片模板引用了哪些欄位決定。`[sound:x]` 變 `audio`（影片副檔名變 `video`）、`<img src>` 變 `image`，其他 HTML 去掉。
-- Cloze note type 依 `{{cN::}}` 展開成 N 張 `kind: cloze` 卡，external_key `anki:<note_id>:c<N>`；挖空內換行轉成空格，額外提示與媒體依模板或 mapping 的正反面配置；一般卡 `anki:<note_id>:<ord>`。輸入答案卡型的正面略過輸入框，背面保留答案。
+- Cloze note 的 `{{cN::答案}}` 每個不同的編號各產生一張 `kind: cloze` 卡，`external_key` 為 `anki:<note_id>:c<N>`。只展開 1–99 的編號，超出範圍的編號會略過並警告。若整段 cloze 文字超過 10,000 個 UTF-16 單位，則略過整筆 note 並警告。
+- 挖空內換行轉成空格，額外提示與媒體依模板或 mapping 的正反面配置。一般卡的 `external_key` 為 `anki:<note_id>:<ord>`。輸入答案卡型的正面略過輸入框，背面保留答案。
 - 每張卡的 revlog 變成 `history[]`，並用 FSRS-5（與 app 相同參數）重播出 `state`；新卡維持新卡，順序沿用 Anki；Anki 暫停的卡匯入後也是暫停。
-- 媒體解到 `--out/media/`（所有 manifest 共用）。輸出前先印每種 note type 的欄位對應預覽、卡數與牌組樹；`--preview` 只印不寫。
-- 不支援格式、空檔或解壓後超過 20 MiB 的媒體在輸出前略過，列入 `missing media (dropped)` 與警告；其餘卡片與有效媒體照常轉換。
-- ZIP 只支援 stored 和 deflate。其他壓縮方式的媒體會略過，collection 或媒體索引用了其他壓縮方式就拒絕轉換。檢查媒體的 8 GiB 額度計入 ZIP 和內層 zstd 的解壓量，也包含讀取後才判定損壞的媒體。
-- cloze 只展開編號 1–99，文字超過 10,000 個 UTF-16 單位就略過整筆 note。略過時會列出警告。整份都沒有可匯入的卡片時，轉換會在寫檔前停止，保留原有的 manifest。
+- 媒體解到 `--out/media/`（所有 manifest 共用）。用 `--preview` 可先看欄位對應、卡數、牌組和警告，不寫檔。整份都沒有可匯入的卡片時，轉換會在寫檔前停止，保留原有的 manifest。
+- ZIP 只支援 stored 和 deflate。collection 或媒體索引使用其他壓縮方式或解壓出錯時，CLI 會停止轉換並回傳結束碼 2。個別媒體解壓出錯、格式不支援、內容為空或解壓後超過 20 MiB 時，會略過該檔，列入 `missing media (dropped)` 與警告。若一般卡因此有一面空白，會略過該卡，僅該卡使用的附件也不會寫出。
+- 每次轉換的媒體檢查額度為 8 GiB。同一個 ZIP 項目只檢查一次，讀取前先扣除宣告的解壓大小，讀取失敗也計入。內層 zstd 解出的資料另計。超過額度就停止轉換，不寫檔。
 - `--mapping` 指定欄位對應，格式見 [examples/mapping.json](examples/mapping.json)：每個 note type 可設 `term`、`definition`、`context`（欄位名）、`kind`、`lang`、`source`、`blocks`（欄位 → `title`／`text`／`translation`／`quote`／`source`／`skip`）、`front`／`back`（欄位清單）或 `templates`（依模板名稱或 ord 分別設 `front`／`back`）、`skip`。
 - 不做音量正規化；做法見 SKILL.md「音量」。
 
