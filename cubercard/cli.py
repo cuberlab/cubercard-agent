@@ -15,7 +15,7 @@ from .api import ApiError, CliError, Client, resolve, write_credentials
 
 SUSPEND_REASONS = ("too_easy", "too_hard", "not_interested", "agent", "import")
 # Control and bidi characters from an .apkg (media and deck names) would forge output lines or drive the terminal.
-UNSAFE_DISPLAY_RE = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+UNSAFE_DISPLAY_RE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 
 def printable(text: str) -> str:
@@ -27,7 +27,7 @@ def out(obj) -> None:
 
 
 def table(rows: list[list], headers: list[str]) -> None:
-    rows = [[("" if v is None else str(v)) for v in r] for r in rows]
+    rows = [["" if v is None else printable(str(v)) for v in r] for r in rows]
     widths = [max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(headers)]
     print("  ".join(h.ljust(w) for h, w in zip(headers, widths)).rstrip())
     for r in rows:
@@ -114,7 +114,7 @@ def flatten(tree: list[dict]) -> list[dict]:
 
 
 def deck_label(d: dict) -> str:
-    return f"{d['id']} ({d['name']})"
+    return printable(f"{d['id']} ({d['name']})")
 
 
 def cmd_decks(args, client: Client) -> int:
@@ -140,7 +140,7 @@ def cmd_decks(args, client: Client) -> int:
         name = mf.check_deck_name(args.name, "deck name")
         deck = client.create_deck(name, id=args.id, parent_id=args.parent, new_per_day=args.new_per_day)
         where = f", under {deck['parent_id']}" if deck.get("parent_id") else ""
-        print(f"created deck {deck['id']} ({deck['name']}, new/day {deck['new_per_day']}{where})")
+        print(f"created deck {deck['id']} ({printable(deck['name'])}, new/day {deck['new_per_day']}{where})")
         return 0
     if action == "set":
         if args.new_per_day is None and not args.name:
@@ -149,19 +149,19 @@ def cmd_decks(args, client: Client) -> int:
             raise CliError("decks set: --apply-to-subdecks needs --new-per-day")
         name = mf.check_deck_name(args.name, "--name") if args.name else None
         deck = client.update_deck(args.id, name=name, new_per_day=args.new_per_day, apply_to_subdecks=args.apply_to_subdecks)
-        print(f"deck {deck['id']}: name={deck['name']} new/day={deck['new_per_day']} cards={deck['card_count']}"
+        print(f"deck {deck['id']}: name={printable(deck['name'])} new/day={deck['new_per_day']} cards={deck['card_count']}"
               + (" (new/day written to every subdeck too)" if args.apply_to_subdecks else ""))
         return 0
     if action == "rename":
         deck = client.update_deck(args.id, name=mf.check_deck_name(args.name, "deck name"))
-        print(f"deck {deck['id']}: renamed to {deck['name']}")
+        print(f"deck {deck['id']}: renamed to {printable(deck['name'])}")
         return 0
     if action == "move":
         parent = None if args.top_level else args.to
         if parent == args.id:
             raise CliError("decks move: a deck cannot be its own parent")
         deck = client.update_deck(args.id, parent_id=parent)
-        print(f"deck {deck['id']} ({deck['name']}): now " + (f"under {deck['parent_id']}" if deck.get("parent_id") else "at the top level"))
+        print(f"deck {deck_label(deck)}: now " + (f"under {deck['parent_id']}" if deck.get("parent_id") else "at the top level"))
         return 0
     if action == "delete":
         res = client.delete_deck(args.id, purge=args.purge)
@@ -180,7 +180,7 @@ def cmd_decks(args, client: Client) -> int:
             out(res)
             return 0
         name = res.get("name") or (res.get("deck") or {}).get("name")
-        print(f"deck {args.id}{f' ({name})' if name else ''}: restored with its subdecks and cards{_counts(res)}")
+        print(f"deck {args.id}{f' ({printable(name)})' if name else ''}: restored with its subdecks and cards{_counts(res)}")
         if res.get("restored_to_root"):
             print(f"warning: its parent deck is gone, so {args.id} is now at the top level", file=sys.stderr)
         return 0
@@ -257,7 +257,7 @@ def upload_media(client: Client, files: dict[str, mf.MediaFile], remote: set[str
                       "this is not a problem with your file: report it, then rerun the same command", file=sys.stderr)
             raise
         uploaded += 1
-        print(f"uploaded {f.path.name} {sha[:12]} {res.get('size')} bytes ({res.get('status')})")
+        print(f"uploaded {printable(f.path.name)} {sha[:12]} {res.get('size')} bytes ({res.get('status')})")
     return uploaded, len(shas) - len(missing)
 
 

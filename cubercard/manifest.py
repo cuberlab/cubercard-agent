@@ -139,6 +139,10 @@ def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
+def cloze_text_too_long(text: str) -> bool:
+    return len(text) > MAX_TEXT_CHARS or utf16_len(text) > MAX_TEXT_CHARS
+
+
 def _cloze_number(digits: str) -> int:
     """Every number above MAX_CLOZE_INDEX is as invalid as the next; long ones become MAX_CLOZE_INDEX + 1
     instead of going through int() (past 4300 digits int() raises)."""
@@ -202,7 +206,7 @@ def expand_cloze_notes(cards: list[Any]) -> list[Any]:
         if len(texts) != 1:
             raise ManifestError(f"{key}: back cloze block must repeat the front cloze text")
         # Every card repeats the whole text: check the limits before expanding, not after.
-        if utf16_len(front_text) > MAX_TEXT_CHARS:
+        if cloze_text_too_long(front_text):
             raise ManifestError(f"{key}: cloze text is longer than {MAX_TEXT_CHARS} characters")
         indexes = cloze_indexes(front_text)
         if not indexes:
@@ -332,6 +336,8 @@ def _blocks(raw: Any, label: str, ctx: _Ctx) -> tuple[list[dict], list[tuple[str
         elif kind == "cloze":
             allow(("type", "text", "index", "lang", "rtl"))
             text = _nonempty(b.get("text"), f"{where}.text")
+            if cloze_text_too_long(text):
+                raise ManifestError(f"{where}: cloze text is longer than {MAX_TEXT_CHARS} characters")
             index: Any = b.get("index")
             if not _is_int(index) or not 1 <= index <= MAX_CLOZE_INDEX:
                 raise ManifestError(f"{where}: cloze index must be an integer 1–{MAX_CLOZE_INDEX}")

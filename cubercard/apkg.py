@@ -25,7 +25,7 @@ import zstandard
 from . import fsrs
 from .api import CliError
 from .manifest import (DECKS_FILE, KINDS, MAX_CLOZE_INDEX, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, MAX_TEXT_CHARS, TEXT_TYPES,
-                       ManifestError, cloze_answers, cloze_indexes, cloze_plain, mime_for, utf16_len)
+                       ManifestError, cloze_answers, cloze_indexes, cloze_plain, cloze_text_too_long, mime_for)
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 COLLECTIONS = ("collection.anki21b", "collection.anki21", "collection.anki2")
@@ -61,10 +61,9 @@ class ApkgError(CliError):
     pass
 
 
+@dataclass
 class DecodeBudget:
-    """Bytes one conversion may still decode; running out stops the whole conversion, not one media file."""
-    def __init__(self, left: int):
-        self.left = left
+    left: int  # Bytes this conversion can still decode.
 
     def charge(self, n: int) -> None:
         self.left -= n
@@ -162,8 +161,7 @@ def _maybe_zstd(data: bytes, limit: int, what: str, budget: DecodeBudget | None 
 
 
 def _read_member(zf: zipfile.ZipFile, member: str, limit: int, what: str, budget: DecodeBudget | None = None) -> bytes:
-    """Read one zip member (zstd-decoded if needed), never holding more than ``limit`` + 1 bytes of output.
-    The raw member may be a zstd frame, which can be slightly larger than its content (ZSTD_compressBound)."""
+    """Read at most ``limit`` + 1 bytes of output, allowing zstd frame overhead inside the zip."""
     raw_limit = limit + (limit >> 8) + 1024
     info = zf.getinfo(member)
     if info.compress_type not in ZIP_METHODS:
@@ -171,9 +169,11 @@ def _read_member(zf: zipfile.ZipFile, member: str, limit: int, what: str, budget
     if info.file_size > raw_limit:
         raise _too_large(what, limit)
     with zf.open(info) as fh:
+        if budget:
+            budget.charge(info.file_size)  # A read can decompress the member and fail its CRC check.
         data = fh.read(raw_limit + 1)
-    if budget:
-        budget.charge(len(data))
+    if budget and len(data) > info.file_size:
+        budget.charge(len(data) - info.file_size)
     if len(data) > raw_limit:
         raise _too_large(what, limit)
     return _maybe_zstd(data, limit, what, budget)
@@ -679,18 +679,19 @@ class Converter:
         name = plan.cloze_text
         value = note["fields"][plan.nt.fields.index(cast(str, name))]
         text = strip_html(value)
-        # The API's cloze syntax is single-line inside each deletion. Preserve
-        # the answer/hint and line breaks outside deletions instead of losing cards.
+        # The API requires single-line deletions. Leave line breaks outside them intact.
         text = re.sub(r"\{\{c\d+::[^{}]*\}\}", lambda match: " ".join(match[0].splitlines()), text)
-        if utf16_len(text) > MAX_TEXT_CHARS:
+        if cloze_text_too_long(text):
             self.warnings.append(f"anki:{note['id']}: cloze text is longer than {MAX_TEXT_CHARS} characters; skipped")
             return []
         indexes = cloze_indexes(text)
         if any(not 1 <= n <= MAX_CLOZE_INDEX for n in indexes):
             self.warnings.append(f"anki:{note['id']}: cloze numbers outside 1–{MAX_CLOZE_INDEX} skipped")
             indexes = [n for n in indexes if 1 <= n <= MAX_CLOZE_INDEX]
-        if not indexes:
+        elif not indexes:
             self.warnings.append(f"anki:{note['id']}: cloze note has no {{{{cN::}}}} in {name!r}; skipped")
+        if not indexes:
+            return []
         by_ord = {c["ord"]: c for c in anki_cards}
         for c in anki_cards:
             if c["ord"] + 1 not in indexes:
@@ -764,15 +765,17 @@ def deck_tree(col: Collection, used: set[int]) -> tuple[list[dict], dict[int, st
 
 def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping: dict | None = None,
             batch_id: str | None = None, write: bool = True) -> dict:
-    """``deck_id`` given: every card goes to that deck, one ``manifest.json``, no ``decks.json``.
-    ``deck_id`` None: the Anki deck tree becomes ``decks.json``; one manifest per Anki deck that has cards
-    (``manifest.json`` when there is one, else ``manifest-<deck id>.json``), its ``deck_id`` being that deck."""
+    """Write one manifest for ``deck_id`` or one per populated Anki deck with a shared ``decks.json``."""
     if write and deck_id and (Path(out_dir) / DECKS_FILE).exists():
         raise ApkgError(f"{out_dir}: contains {DECKS_FILE}; use a fresh --out directory with --deck")
     col = read_apkg(path)
     plans = plan_types(col, mapping or {})
     conv = Converter(col, plans)
     items = sorted(conv.convert(), key=order_key)
+    if not items:
+        col.zip.close()
+        reason = next((f": {w}" for w in conv.warnings if w.endswith("skipped")), "")
+        raise ApkgError(f"{path}: no cards to import{reason}")
     base_batch = batch_id or f"anki:{col.source_sha256[:16]}"
     if deck_id and batch_id is None:
         base_batch += ':' + deck_id
@@ -780,8 +783,6 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
     if deck_id:
         groups = {deck_id: [card for card, _ in items]}
     else:
-        if not items:
-            raise ApkgError(f"{path}: no cards to import")
         homeless = [card["external_key"] for card, _ in items if conv.home.get(card["external_key"]) is None]
         if homeless:
             raise ApkgError(f"no Anki deck for {', '.join(homeless[:5])}; give --deck to put every card in one deck")

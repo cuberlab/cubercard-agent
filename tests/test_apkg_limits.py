@@ -54,13 +54,46 @@ def test_names_sharing_a_member_decode_it_once(tmp_path, monkeypatch):
     assert reads.count("0") == 1
 
 
-def test_media_check_stops_at_the_shared_decode_budget(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bad_crc", [False, True])
+def test_media_check_stops_at_the_shared_decode_budget(tmp_path, monkeypatch, bad_crc):
     path = fx.build(tmp_path)
-    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", len(fx.AUDIO) - 1)
-    with pytest.raises(CliError, match="decodes to more than"):
-        apkg.convert(path, "french", tmp_path / "out", write=False)
-    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", len(fx.AUDIO) + len(fx.IMAGE))
-    assert apkg.convert(path, "french", tmp_path / "out", write=False)["missing_media"] == []
+    if bad_crc:
+        # The legacy fixture stores the audio verbatim. A changed byte makes its final CRC check fail.
+        path.write_bytes(path.read_bytes().replace(fx.AUDIO, b"?" + fx.AUDIO[1:], 1))
+    total = len(fx.AUDIO) + len(fx.IMAGE)
+    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", total)
+    report = apkg.convert(path, "french", tmp_path / "out", write=False)
+    assert report["missing_media"] == (["bonjour.mp3"] if bad_crc else [])
+    assert "map.png" in report["media"]
+    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", total - 1)
+    for write in (False, True):
+        with pytest.raises(CliError, match="decodes to more than"):
+            apkg.convert(path, "french", tmp_path / "out", write=write)
+    assert not (tmp_path / "out").exists()
+
+
+def test_skipped_cloze_does_not_spend_media_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(fx, "CLOZE_TEXT", "{{c100::France}}")
+    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", len(fx.AUDIO))
+    out = tmp_path / "out"
+    report = apkg.convert(fx.build(tmp_path), "french", out)
+    assert any("outside 1–99" in w for w in report["warnings"])
+    assert report["media"] == ["bonjour.mp3"]
+    assert not (out / "media" / "map.png").exists()
+    assert [c["external_key"] for c in mf.prepare(report["manifest"], out).cards] == [f"anki:{fx.BASIC_NID}:0"]
+
+
+@pytest.mark.parametrize("deck", [None, "french"])
+def test_no_importable_cards_preserves_existing_manifest(tmp_path, monkeypatch, deck):
+    monkeypatch.setattr(fx, "CLOZE_TEXT", "{{c1::France}}" + "x" * 10_000)
+    path = fx.build(tmp_path)
+    out = tmp_path / "out"
+    apkg.convert(path, "french", out)
+    original = (out / "manifest.json").read_bytes()
+    mapping = {"note_types": {"Basic": {"skip": True}}}
+    with pytest.raises(apkg.ApkgError, match="no cards to import.*longer than 10000"):
+        apkg.convert(path, deck, out, mapping)
+    assert (out / "manifest.json").read_bytes() == original
 
 
 def test_apkg_cloze_limits_apply_before_expansion(tmp_path, monkeypatch):
@@ -77,19 +110,6 @@ def test_apkg_cloze_limits_apply_before_expansion(tmp_path, monkeypatch):
     report = apkg.convert(fx.build(tmp_path / "y"), "french", tmp_path / "out2", write=False)
     assert not any(c.get("kind") == "cloze" for m in report["manifests"] for c in m["manifest"]["cards"])
     assert any("longer than 10000" in w for w in report["warnings"])
-
-
-def _note(text):
-    block = {"type": "cloze", "text": text}
-    return {"external_key": "n1", "kind": "cloze", "front": [block], "back": [dict(block)]}
-
-
-def test_manifest_cloze_note_limits_apply_before_expansion():
-    with pytest.raises(mf.ManifestError, match="cloze numbers must be 1–99"):
-        mf.expand_cloze_notes([_note("{{c1::a}} {{c" + "9" * 5000 + "::b}}")])
-    with pytest.raises(mf.ManifestError, match="longer than 10000"):
-        mf.expand_cloze_notes([_note("{{c1::a}}" + "x" * 10_000)])
-    assert len(mf.expand_cloze_notes([_note("{{c1::a}} {{c99::b}}")])) == 2
 
 
 def test_archive_names_cannot_forge_output_lines(tmp_path, monkeypatch, capsys):

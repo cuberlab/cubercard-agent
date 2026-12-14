@@ -91,9 +91,10 @@ def test_schedule_sends_based_on_version_and_prints_409_state(server, capsys):
 
 def test_create_uploads_missing_media_then_batches_and_stops_on_failure(server, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("cubercard.manifest.MAX_BATCH_CARDS", 2)
-    (tmp_path / "a.mp3").write_bytes(b"audio-a")
+    name = "a\u202eb.mp3"
+    (tmp_path / name).write_bytes(b"audio-a")
     cards = [{"external_key": f"k{i}", "term": "t", "definition": "d", "context": "c", "source": "s",
-              "front": [{"type": "audio", "filename": "a.mp3"}], "back": [{"type": "text", "text": "x"}]} for i in range(3)]
+              "front": [{"type": "audio", "filename": name}], "back": [{"type": "text", "text": "x"}]} for i in range(3)]
     path = tmp_path / "m.json"
     path.write_text(json.dumps({"batch_id": "b", "deck_id": "deck", "cards": cards}))
 
@@ -115,6 +116,7 @@ def test_create_uploads_missing_media_then_batches_and_stops_on_failure(server, 
     calls = server(handler)
     assert cli.main(["create", "--manifest", str(path)]) == 1
     captured = capsys.readouterr()
+    assert r"uploaded a\u202eb.mp3 " in captured.out and name not in captured.out
     assert "created  k0" in captured.out and "batch 1/2 b:part001: created 2" in captured.out
     assert "batch 2/2 (b:part002, 1 cards) failed" in captured.err and "409 content_conflict" in captured.err
     assert [c.method for c in calls] == ["POST", "PUT", "POST", "POST"]
@@ -247,6 +249,8 @@ def test_deck_names_with_double_colon_are_rejected_locally(server, capsys):
     (["decks", "move", "grace", "--to", "root"], {"parent_id": "root"}, "deck grace (Grace): now under root"),
     (["decks", "move", "grace", "--to", "turkish"], {"parent_id": "turkish"}, "deck grace (Grace): now under turkish"),
     (["decks", "rename", "grace", "Grace 2"], {"name": "Grace 2"}, "deck grace: renamed to Grace 2"),
+    (["decks", "rename", "grace", "Grace\n2"], {"name": "Grace\n2"}, r"deck grace: renamed to Grace\u000a2"),
+    (["decks", "set", "grace", "--name", "A\u2028B"], {"name": "A\u2028B"}, r"name=A\u2028B"),
     (["decks", "set", "english", "--new-per-day", "5", "--apply-to-subdecks"], {"new_per_day": 5, "apply_to_subdecks": True},
      "(new/day written to every subdeck too)"),
     (["decks", "set", "english", "--new-per-day", "5"], {"new_per_day": 5}, "new/day=5"),
@@ -289,11 +293,12 @@ def test_decks_delete_trash_and_purge(server, capsys):
     assert [c.url.params.get("purge") for c in calls] == [None, "1"]
 
 
-def test_decks_restore_warns_when_back_at_top_level(server, capsys):
-    calls = server(lambda r: httpx.Response(200, json={"id": "grace", "name": "Grace (2)", "restored_to_root": True}))
+@pytest.mark.parametrize("name, shown", [("Grace (2)", "Grace (2)"), ("Grace\r2", r"Grace\u000d2")])
+def test_decks_restore_warns_when_back_at_top_level(server, capsys, name, shown):
+    calls = server(lambda r: httpx.Response(200, json={"id": "grace", "name": name, "restored_to_root": True}))
     assert cli.main(["decks", "restore", "grace"]) == 0
     captured = capsys.readouterr()
-    assert captured.out.strip() == "deck grace (Grace (2)): restored with its subdecks and cards"
+    assert captured.out.strip() == f"deck grace ({shown}): restored with its subdecks and cards"
     assert "now at the top level" in captured.err
     assert [(c.method, c.url.path) for c in calls] == [("POST", "/v1/decks/grace/restore")]
 
@@ -412,6 +417,22 @@ def test_create_dry_run_lists_decks_to_create_without_writing(server, tmp_path, 
     assert "deck anki-10 (Kids): would be created under anki-12" in out
     assert "decks: 3 to create, 0 already exist" in out and "deck anki-10: created from decks.json" in out
     assert {c.method for c in calls} == {"GET"}
+
+
+def test_imported_deck_name_is_escaped_only_for_display(server, tmp_path, capsys):
+    name = "語言\u061c法文\u2028A\u2029B"
+    shown = r"語言\u061c法文\u2028A\u2029B"
+    folder = _import_dir(tmp_path, [{"id": "anki-10", "name": name, "parent": None}])
+    handler, decks = _deck_server([])
+    server(handler)
+    create = ["create", "--manifest", str(folder / "manifest.json")]
+    for args in (create + ["--dry-run"], create, ["decks", "list"]):
+        assert cli.main(args) == 0
+        output = capsys.readouterr().out
+        assert shown in output and name not in output
+    assert decks["anki-10"]["name"] == name
+    assert cli.main(["decks", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["name"] == name
 
 
 def test_create_with_explicit_decks_file(server, tmp_path, capsys):

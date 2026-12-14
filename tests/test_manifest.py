@@ -66,10 +66,32 @@ def test_history_and_state_rules():
 CLOZE = "Paris is the capital of {{c1::France::國家}}, Berlin of {{c2::Germany}}."
 
 
-def cloze_note(key="geo:capitals"):
+def cloze_note(key="geo:capitals", text=CLOZE):
     return {"external_key": key, "kind": "cloze", "source": "test",
-            "front": [{"type": "cloze", "text": CLOZE}],
-            "back": [{"type": "cloze", "text": CLOZE}, {"type": "text", "text": "extra"}]}
+            "front": [{"type": "cloze", "text": text}],
+            "back": [{"type": "cloze", "text": text}, {"type": "text", "text": "extra"}]}
+
+
+def test_manifest_cloze_note_limits_apply_before_expansion():
+    with pytest.raises(mf.ManifestError, match="cloze numbers must be 1–99"):
+        mf.expand_cloze_notes([cloze_note(text="{{c1::a}} {{c" + "9" * 5000 + "::b}}")])
+    with pytest.raises(mf.ManifestError, match="longer than 10000"):
+        mf.expand_cloze_notes([cloze_note(text="{{c1::a}}" + "x" * 10_000)])
+    assert len(mf.expand_cloze_notes([cloze_note(text="{{c1::a}} {{c99::b}}")])) == 2
+
+
+def test_explicit_cloze_text_limit_counts_utf16_units():
+    prefix = "{{c1::a}}"
+    text = prefix + "🌍" + "x" * (10_000 - len(prefix) - 2)
+    card = mf.expand_cloze_notes([cloze_note(text=text)])[0]
+    assert len(mf.prepare(manifest(card), None).cards) == 1
+    patch = {}
+    for side in ("front", "back"):
+        patch[side] = [{**card[side][0], "text": text + "x"}]
+    with pytest.raises(mf.ManifestError, match="longer than 10000"):
+        mf.prepare(manifest({**card, **patch}), None)
+    with pytest.raises(mf.ManifestError, match="longer than 10000"):
+        mf.resolve_card(patch, None, card)
 
 
 def test_cloze_note_expands_to_one_card_per_number():
