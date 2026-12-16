@@ -80,6 +80,26 @@ def test_manifest_cloze_note_limits_apply_before_expansion():
     assert len(mf.expand_cloze_notes([cloze_note(text="{{c1::a}} {{c99::b}}")])) == 2
 
 
+def test_cloze_expansion_validates_keys_and_face_shape():
+    with pytest.raises(mf.ManifestError, match="expanded external_key"):
+        mf.prepare(manifest(cloze_note(key="k" * 510)), None)
+    note = cloze_note()
+    note["back"] *= mf.MAX_BLOCKS
+    with pytest.raises(mf.ManifestError, match="blocks"):
+        mf.prepare(manifest(note), None)
+
+
+def test_cloze_expansion_budget_is_shared_across_notes(monkeypatch):
+    first = cloze_note(key="a")
+    second = cloze_note(key="b")
+    first["context"] = second["context"] = "auxiliary" * 100
+    cost = sum(mf._cloze_size(c) for c in mf.expand_cloze_notes([first]))
+    monkeypatch.setattr(mf, "MAX_CLOZE_EXPANSION_BYTES", cost)
+    assert len(mf.prepare(manifest(first), None).cards) == 2
+    with pytest.raises(mf.ManifestError, match="cloze cards exceed"):
+        mf.prepare(manifest(first, second), None)
+
+
 def test_explicit_cloze_text_limit_counts_utf16_units():
     prefix = "{{c1::a}}"
     text = prefix + "🌍" + "x" * (10_000 - len(prefix) - 2)

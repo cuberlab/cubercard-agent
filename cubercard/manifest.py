@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -25,6 +26,7 @@ MAX_BATCH_BYTES = 1_900_000
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 MAX_BLOCKS = 50
 MAX_CLOZE_INDEX = 99
+MAX_CLOZE_EXPANSION_BYTES = 256 << 20  # Conservative budget for all auto-expanded cards in one import.
 MAX_TEXT_CHARS = 10_000  # per text field, counted in UTF-16 units like the server
 KINDS = ("basic", "sentence", "text_recall", "alphabet", "cloze")
 DIRECTIONS = ("listen", "read", "speak", "write")
@@ -183,27 +185,59 @@ def safe_relative(name: str, label: str) -> PurePosixPath:
 
 # ---------------------------------------------------------------- cloze expansion
 
-def expand_cloze_notes(cards: list[Any]) -> list[Any]:
+def _cloze_size(value: Any, depth: int = 0) -> int:
+    """Estimate expanded JSON without first serializing or copying the card."""
+    if depth > 12:  # Card blocks, breakdown rows and history entries are all shallower.
+        raise ManifestError("cloze card contains excessively nested data")
+    if isinstance(value, str):
+        return 2 + 6 * len(value)  # JSON escaping, including control characters.
+    if isinstance(value, dict):
+        return 2 + sum(32 + _cloze_size(k, depth + 1) + _cloze_size(v, depth + 1) for k, v in value.items())
+    if isinstance(value, list):
+        return 2 + sum(32 + _cloze_size(v, depth + 1) for v in value)
+    if isinstance(value, int):
+        return 2 + value.bit_length()
+    return 32  # Other JSON scalars: null, bool, float.
+
+
+class ClozeExpansionBudget:
+    def __init__(self):
+        self.remaining = MAX_CLOZE_EXPANSION_BYTES
+
+    def charge(self, card: dict) -> None:
+        self.remaining -= _cloze_size(card)
+        if self.remaining < 0:
+            raise ManifestError("expanded cloze cards exceed the import size budget")
+
+
+def _iter_cloze_notes(cards: list[Any], *, copy_expanded: bool = False) -> Iterator[Any]:
     """A ``kind: cloze`` entry whose cloze blocks have no ``index`` is a note: one card per cN."""
-    out = []
+    budget = ClozeExpansionBudget()
     for i, raw in enumerate(cards):
         if not (isinstance(raw, dict) and raw.get("kind") == "cloze"):
-            out.append(raw)
+            yield raw
             continue
-        blocks = [b for side in ("front", "back") for b in (raw.get(side) or []) if isinstance(b, dict) and b.get("type") == "cloze"]
+        for side in ("front", "back"):
+            face = raw.get(side)
+            if not isinstance(face, list) or len(face) > MAX_BLOCKS:
+                raise ManifestError(f"cards[{i}].{side} must be a block array with at most {MAX_BLOCKS} blocks")
+        blocks = [b for side in ("front", "back") for b in raw[side] if isinstance(b, dict) and b.get("type") == "cloze"]
         if not blocks or all("index" in b for b in blocks):
-            out.append(raw)
+            yield raw
             continue
         if any("index" in b for b in blocks):
             raise ManifestError(f"cards[{i}]: give index on every cloze block or on none (to expand the note)")
         if raw.get("history") or raw.get("state"):
             raise ManifestError(f"cards[{i}]: history/state belong to a single card; expand the cloze note yourself")
         key = _nonempty(raw.get("external_key"), f"cards[{i}].external_key")
-        texts = {b.get("text") for b in blocks}
+        if len(key) > 512:
+            raise ManifestError(f"cards[{i}]: external_key is longer than 512 chars")
+        if raw.keys() - CARD_KEYS:
+            raise ManifestError(f"cards[{i}]: unknown field(s) in cloze note")
         front_text = next((b.get("text") for b in raw.get("front") or [] if isinstance(b, dict) and b.get("type") == "cloze"), None)
         if not isinstance(front_text, str):
             raise ManifestError(f"{key}: cloze note needs a cloze block on the front")
-        if len(texts) != 1:
+        if any(b.get("text") != front_text for b in blocks):
             raise ManifestError(f"{key}: back cloze block must repeat the front cloze text")
         # Every card repeats the whole text: check the limits before expanding, not after.
         if cloze_text_too_long(front_text):
@@ -213,19 +247,25 @@ def expand_cloze_notes(cards: list[Any]) -> list[Any]:
             raise ManifestError(f"{key}: cloze text has no {{{{cN::…}}}} deletion")
         if indexes[0] < 1 or indexes[-1] > MAX_CLOZE_INDEX:
             raise ManifestError(f"{key}: cloze numbers must be 1–{MAX_CLOZE_INDEX}")
+        if len(key) + len(f":c{indexes[-1]}") > 512:
+            raise ManifestError(f"cards[{i}]: expanded external_key is longer than 512 chars")
+        context = cloze_plain(front_text)
         for n in indexes:
-            card = copy.deepcopy(raw)
+            card = dict(raw)
             card["external_key"] = f"{key}:c{n}"
             for side in ("front", "back"):
-                for b in card.get(side) or []:
-                    if isinstance(b, dict) and b.get("type") == "cloze":
-                        b["index"] = n
+                card[side] = [dict(b, index=n) if isinstance(b, dict) and b.get("type") == "cloze" else b
+                              for b in raw[side]]
             answers, hints = cloze_answers(front_text, n)
             card.setdefault("term", " / ".join(answers))
             card.setdefault("definition", " / ".join(hints) or " / ".join(answers))
-            card.setdefault("context", cloze_plain(front_text))
-            out.append(card)
-    return out
+            card.setdefault("context", context)
+            budget.charge(card)
+            yield copy.deepcopy(card) if copy_expanded else card
+
+
+def expand_cloze_notes(cards: list[Any]) -> list[Any]:
+    return list(_iter_cloze_notes(cards, copy_expanded=True))
 
 
 # ---------------------------------------------------------------- validation
@@ -308,7 +348,7 @@ def _blocks(raw: Any, label: str, ctx: _Ctx) -> tuple[list[dict], list[tuple[str
                 _nonempty(r["source"], f"{where} row source")
                 _nonempty(r["target"], f"{where} row target")
             lang_rtl()
-            out.append(dict(b))
+            out.append(dict(b, rows=[dict(r) for r in rows]))
         elif kind in MEDIA_TYPES:
             allow(("type", "filename", "sha256", "autoplay", "loudness_lufs"))
             declared = b.get("sha256")
@@ -470,7 +510,7 @@ def prepare(data: dict, media_dir: Path | None, *, require_files: bool = True, n
     now = now or datetime.now(timezone.utc)
     ctx = _Ctx(media_dir, require_files)
     cards, seen = [], set()
-    for i, raw in enumerate(expand_cloze_notes(raw_cards)):
+    for i, raw in enumerate(_iter_cloze_notes(raw_cards)):
         card = validate_card(raw, f"cards[{i}]", ctx, now)
         if card["external_key"] in seen:
             raise ManifestError(f"duplicate external_key: {card['external_key']}")

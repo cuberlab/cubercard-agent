@@ -1,11 +1,12 @@
 """Bounds on hostile .apkg input: zip methods, shared media decode work, cloze expansion, printed names."""
+import sqlite3
 import zipfile
 import zlib
 
 import pytest
 import zstandard
 
-from cubercard import apkg, cli, manifest as mf
+from cubercard import apkg, cli, display, manifest as mf
 from cubercard.api import CliError
 from tests import apkg_fixture as fx
 
@@ -90,7 +91,7 @@ def test_deflate_error_drops_only_the_bad_media(tmp_path, monkeypatch):
     out = tmp_path / "out"
     report = apkg.convert(path, "french", out)
     assert report["missing_media"] == ["bonjour.mp3"]
-    assert any("cannot decode media file bonjour.mp3: invalid deflate data" in w for w in report["warnings"])
+    assert any("dropped media bonjour.mp3: cannot decode media file: invalid deflate data" in w for w in report["warnings"])
     assert (out / "manifest.json").is_file()
     assert (out / "media" / "map.png").read_bytes() == fx.IMAGE
     assert not (out / "media" / "bonjour.mp3").exists()
@@ -214,3 +215,129 @@ def test_archive_names_cannot_forge_output_lines(tmp_path, monkeypatch, capsys):
     assert "\x1b" not in out
     assert not any(line.startswith("next: run-this") for line in out.splitlines())
     assert "x.mp3\\u000anext: run-this \\u001b[2J.mp3" in out
+
+
+def test_sqlite_errors_use_cli_diagnostic(tmp_path, monkeypatch, capsys):
+    path = fx.build(tmp_path)
+
+    def fail_query(conn):
+        raise sqlite3.OperationalError("field\nname")
+
+    monkeypatch.setattr(apkg, "_legacy_models", fail_query)
+    assert cli.main(["apkg-to-manifest", str(path), "--out", str(tmp_path / "out"), "--preview"]) == 2
+    assert r"field\u000aname" in capsys.readouterr().err
+
+
+def test_preview_bounds_text_before_escaping(monkeypatch):
+    monkeypatch.setattr(display, "MAX_DISPLAY_CHARS", 4)
+    assert cli.printable("\n" * 5) == r"\u000a" * 4 + "…"
+    assert cli.printable("abcd") == "abcd"
+
+
+def test_preview_clips_archive_labels_before_formatting(tmp_path, monkeypatch):
+    report = apkg.convert(fx.build(tmp_path), "french", tmp_path / "out", write=False)
+    plan = report["plans"][fx.BASIC_MID]
+    plan.nt.name = "A" * 24
+    monkeypatch.setattr(display, "MAX_DISPLAY_CHARS", 12)
+    assert any("note type: " + "A" * 12 + "…" in line for line in apkg.iter_preview_lines(report))
+    assert plan.nt.name == "A" * 24
+
+
+def test_schema18_rejects_noninteger_template_ordinal(tmp_path):
+    path = tmp_path / "collection.db"
+    fx.schema18_db(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("UPDATE templates SET ord = ?", (b"invalid",))
+        with pytest.raises(apkg.ApkgError, match="^template ordinal must be an integer$"):
+            apkg._schema18_models(conn)
+    finally:
+        conn.close()
+
+
+def test_failed_aliases_keep_only_their_own_labels(tmp_path, monkeypatch):
+    path, names = _aliased(tmp_path, monkeypatch, 3)
+    _fail_member_read(monkeypatch, "0")
+    report = apkg.convert(path, "french", tmp_path / "out", write=False)
+    for name in names:
+        warning, = (w for w in report["warnings"] if w.startswith(f"dropped media {name}:"))
+        assert all(other not in warning for other in names if other != name)
+
+
+def test_preview_counts_warnings_beyond_retention_limit(tmp_path, monkeypatch):
+    path, _ = _aliased(tmp_path, monkeypatch, 52)
+    _fail_member_read(monkeypatch, "0")
+    report = apkg.convert(path, "french", tmp_path / "out", write=False)
+    assert len(report["warnings"]) == 50
+    assert report["omitted_media_warnings"] == 2
+    assert apkg.preview_lines(report)[-1] == "… 2 more warnings"
+
+
+def test_write_preflights_work_for_every_alias(tmp_path, monkeypatch):
+    path, names = _aliased(tmp_path, monkeypatch, 3)
+    col = apkg.read_apkg(path)
+    try:
+        conv = apkg.Converter(col, apkg.plan_types(col, {}))
+        conv.convert()
+        preflight_cost = apkg.MAX_MEDIA_CHECK_BYTES - conv.budget.left
+        write_cost = sum(conv.member_work[member] for member in conv.used_media.values())
+    finally:
+        col.zip.close()
+    assert write_cost > preflight_cost
+    out = tmp_path / "out"
+    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", write_cost - 1)
+    with pytest.raises(apkg.ApkgError, match="writing media aliases"):
+        apkg.convert(path, "french", out)
+    assert not out.exists()
+    monkeypatch.setattr(apkg, "MAX_MEDIA_CHECK_BYTES", write_cost)
+    apkg.convert(path, "french", out)
+    assert all((out / "media" / name).read_bytes() == fx.AUDIO for name in names)
+
+
+def test_small_deflated_member_debits_decoder_granularity(tmp_path):
+    path = tmp_path / "media.zip"
+    _rewrite(path, {"0": b"x"})
+    budget = apkg.DecodeBudget(zipfile.ZipExtFile.MIN_READ_SIZE + (1 << zlib.MAX_WBITS))
+    with zipfile.ZipFile(path) as zf:
+        assert apkg._read_member(zf, "0", 10, "media", budget) == b"x"
+    assert budget.left == 0
+
+
+def test_failed_zstd_read_debits_requested_work(monkeypatch):
+    requests = []
+
+    class Reader:
+        def stream_reader(self, data):
+            return self
+
+        def read(self, size):
+            requests.append(size)
+            raise zstandard.ZstdError("simulated decoder failure")
+
+    monkeypatch.setattr(zstandard, "ZstdDecompressor", Reader)
+    budget = apkg.DecodeBudget(zstandard.BLOCKSIZE_MAX + 11)
+    with pytest.raises(zstandard.ZstdError):
+        apkg._maybe_zstd(apkg.ZSTD_MAGIC, 5, "media", budget)
+    assert requests == [6]
+    assert budget.left == 5
+    with pytest.raises(CliError, match="decodes to more than"):
+        apkg._maybe_zstd(apkg.ZSTD_MAGIC, 5, "media", budget)
+
+
+def test_oversized_zstd_read_debits_buffered_output():
+    compressed = zstandard.ZstdCompressor().compress(b"sample")
+    budget = apkg.DecodeBudget(zstandard.BLOCKSIZE_MAX + 4)
+    with pytest.raises(apkg.ApkgError, match="larger than 3 bytes"):
+        apkg._maybe_zstd(compressed, 3, "media", budget)
+    assert budget.left == 0
+
+
+def test_apkg_cloze_budget_includes_auxiliary_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(mf, "MAX_CLOZE_EXPANSION_BYTES", 12_000)
+    monkeypatch.setattr(fx, "CLOZE_EXTRA", "definition " * 100)
+    path = fx.build(tmp_path)
+    out = tmp_path / "out"
+    for write in (False, True):
+        with pytest.raises(CliError, match="cloze cards exceed"):
+            apkg.convert(path, "french", out, write=write)
+    assert not out.exists()

@@ -32,7 +32,7 @@ key 存在 `~/.config/cubercard/credentials`（權限 600，有設 `XDG_CONFIG_H
 
 每個指令都有 `--help`。server 回錯誤時，CLI 原文印出 `error` 代碼與 `detail`，結束碼 1；本機檔案或參數錯誤結束碼 2。
 
-匯入預覽、牌組與媒體名稱的文字顯示，以及本機錯誤訊息，會把控制字元、換行和雙向文字控制符號顯示為 `\uXXXX`。例如名稱中的換行會顯示為 `\u000a`。檔名、API 傳值和 `--json` 的資料保留原值。
+匯入預覽、牌組與媒體名稱的文字顯示，以及本機錯誤訊息，會把控制字元、換行和雙向文字控制符號顯示為 `\uXXXX`。例如名稱中的換行會顯示為 `\u000a`。人類可讀輸出會先截短過長的名稱與預覽列，再跳脫控制字元。檔名、API 傳值和 `--json` 的資料保留原值。
 
 ### `auth`：存 key
 
@@ -75,7 +75,7 @@ cubercard create --manifest batch.json --media-dir clips/
 ```
 
 - 先在本機驗證整份 manifest（規則見 [docs/api.md](docs/api.md) 與 [SKILL.md](SKILL.md)）。
-- cloze 的 `text` 最多 10,000 個 UTF-16 單位，建卡和改卡都會檢查。省略 `index` 時，CLI 在展開前檢查所有挖空編號，只要有一個超出 1–99 就拒絕整份 manifest。自行展開時，每張卡的 `index` 必須在 1–99 內且對應到文字中的挖空。
+- cloze 的 `text` 最多 10,000 個 UTF-16 單位，建卡和改卡都會檢查。省略 `index` 時，CLI 在展開前檢查所有挖空編號，只要有一個超出 1–99 就拒絕整份 manifest。manifest 與 Anki 匯入各自對本次自動展開的 cloze 卡片採用 256 MiB 的保守大小估算，包含附加欄位；超過額度會停止匯入。自行展開時，每張卡的 `index` 必須在 1–99 內且對應到文字中的挖空。
 - 媒體 block 寫 `filename`（相對 `--media-dir`，預設 manifest 所在目錄）；CLI 算 SHA-256，`POST /v1/media/check` 只上傳缺的，送給 server 的 block 只帶 `sha256`。
 - 超過 500 張（或單批超過約 1.9 MB）自動切成 `<batch_id>:part001`、`part002`…依序送；某批失敗就停下並印出是哪一批，前面的批次已寫入，修好後整份重跑即可（已寫入的批次會 replay）。
 - 每張卡印 `created` 或 `existing`。同一份 manifest 重跑不會重複建卡。
@@ -140,7 +140,7 @@ cubercard create --manifest french-import/manifest.json
 - 每張卡的 revlog 變成 `history[]`，並用 FSRS-5（與 app 相同參數）重播出 `state`；新卡維持新卡，順序沿用 Anki；Anki 暫停的卡匯入後也是暫停。
 - 媒體解到 `--out/media/`（所有 manifest 共用）。用 `--preview` 可先看欄位對應、卡數、牌組和警告，不寫檔。整份都沒有可匯入的卡片時，轉換會在寫檔前停止，保留原有的 manifest。
 - ZIP 只支援 stored 和 deflate。collection 或媒體索引使用其他壓縮方式或解壓出錯時，CLI 會停止轉換並回傳結束碼 2。個別媒體解壓出錯、格式不支援、內容為空或解壓後超過 20 MiB 時，會略過該檔，列入 `missing media (dropped)` 與警告。若一般卡因此有一面空白，會略過該卡，僅該卡使用的附件也不會寫出。
-- 每次轉換的媒體檢查額度為 8 GiB。同一個 ZIP 項目只檢查一次，讀取前先扣除宣告的解壓大小，讀取失敗也計入。內層 zstd 解出的資料另計。超過額度就停止轉換，不寫檔。
+- 媒體預檢與寫檔各有 8 GiB 解碼工作額度。預檢以 ZIP 項目去重，寫檔前會按每個檔名加總工作量。ZIP 讀取計入壓縮輸入與解壓輸出兩者的較大值，deflate 另預留解碼器讀取區塊的空間。內層 zstd 另計，讀取失敗也扣額。預檢或預估寫檔工作量超限時會在寫檔前停止。
 - `--mapping` 指定欄位對應，格式見 [examples/mapping.json](examples/mapping.json)：每個 note type 可設 `term`、`definition`、`context`（欄位名）、`kind`、`lang`、`source`、`blocks`（欄位 → `title`／`text`／`translation`／`quote`／`source`／`skip`）、`front`／`back`（欄位清單）或 `templates`（依模板名稱或 ord 分別設 `front`／`back`）、`skip`。
 - 不做音量正規化；做法見 SKILL.md「音量」。
 

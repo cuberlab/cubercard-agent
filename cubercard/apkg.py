@@ -13,20 +13,23 @@ import hashlib
 import html
 import json
 import re
+import reprlib
 import sqlite3
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import AbstractSet, Any, cast
+from typing import AbstractSet, Any, Iterator, cast
 
 import zstandard
 
 from . import fsrs
 from .api import CliError
-from .manifest import (DECKS_FILE, KINDS, MAX_CLOZE_INDEX, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, MAX_TEXT_CHARS, TEXT_TYPES,
-                       ManifestError, cloze_answers, cloze_indexes, cloze_plain, cloze_text_too_long, mime_for)
+from .display import short_text
+from .manifest import (DECKS_FILE, KINDS, MAX_BLOCKS, MAX_CLOZE_INDEX, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, MAX_TEXT_CHARS,
+                       TEXT_TYPES, ClozeExpansionBudget, ManifestError, cloze_answers, cloze_indexes, cloze_plain,
+                       cloze_text_too_long, mime_for)
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 COLLECTIONS = ("collection.anki21b", "collection.anki21", "collection.anki2")
@@ -150,13 +153,24 @@ def _maybe_zstd(data: bytes, limit: int, what: str, budget: DecodeBudget | None 
     reader = zstandard.ZstdDecompressor().stream_reader(data)
     chunks, total = [], 0
     while True:
-        chunk = reader.read(min(1 << 20, limit + 1 - total))
+        request = min(1 << 20, limit + 1 - total)
+        if budget:
+            request = min(request, budget.left + 1)  # Allow an EOF probe at the exact limit.
+        try:
+            chunk = reader.read(request)
+        except zstandard.ZstdError:
+            if budget:
+                # A failed call can discard both its output and a partial native decode block.
+                budget.charge(request + zstandard.BLOCKSIZE_MAX)
+            raise
         if not chunk:
             return b"".join(chunks)
         total += len(chunk)
         if budget:
             budget.charge(len(chunk))
         if total > limit:
+            if budget:
+                budget.charge(zstandard.BLOCKSIZE_MAX)  # The decoder may still hold unreturned output.
             raise _too_large(what, limit)
         chunks.append(chunk)
 
@@ -170,7 +184,12 @@ def _read_member(zf: zipfile.ZipFile, member: str, limit: int, what: str, budget
     try:
         with zf.open(info) as fh:
             if budget:
-                budget.charge(info.file_size)  # A read can decompress the member and fail its CRC check.
+                cost = info.file_size
+                if cost and info.compress_type == zipfile.ZIP_DEFLATED:
+                    # zipfile rounds the last read up and may flush pending zlib output
+                    # before slicing it to the declared length. Reserve a window for the drain.
+                    cost += zipfile.ZipExtFile.MIN_READ_SIZE - 1 + (1 << zlib.MAX_WBITS)
+                budget.charge(max(cost, info.compress_size))  # Includes input work and failed CRC checks.
             return _maybe_zstd(fh.read(info.file_size), limit, what, budget)  # zipfile truncates after inflating.
     except (zlib.error, zipfile.BadZipFile, zstandard.ZstdError, EOFError) as error:
         raise ApkgError(f"cannot decode {what}: {error}") from error
@@ -217,6 +236,8 @@ def _schema18_models(conn) -> tuple[dict[int, NoteType], dict[int, str]]:
         fields = [r[0] for r in conn.execute("SELECT name FROM fields WHERE ntid = ? ORDER BY ord", (ntid,))]
         tmpls = []
         for ord_, tname, tconfig in conn.execute("SELECT ord, name, config FROM templates WHERE ntid = ? ORDER BY ord", (ntid,)):
+            if not isinstance(ord_, int):
+                raise ApkgError("template ordinal must be an integer")
             f = proto_fields(tconfig or b"")
             q = f.get(1, [b""])[0].decode("utf-8")
             a = f.get(2, [b""])[0].decode("utf-8")
@@ -246,23 +267,31 @@ def read_apkg(path: str | Path) -> Collection:
         raise ApkgError(f"{path}: no collection.anki21b / anki21 / anki2 inside")
     data = _read_member(zf, member, MAX_COLLECTION_BYTES, f"{path}: {member}")
     conn = sqlite3.connect(":memory:")
-    conn.deserialize(data)
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    note_types, decks = _schema18_models(conn) if "notetypes" in tables else _legacy_models(conn)
-    notes = {nid: {"id": nid, "mid": mid, "fields": flds.split("\x1f"), "tags": tags.split()}
-             for nid, mid, flds, tags in conn.execute("SELECT id, mid, flds, tags FROM notes")}
-    cards: list[dict[str, Any]] = [dict(zip(("id", "nid", "did", "ord", "type", "queue", "due", "odid"), r))
-             for r in conn.execute("SELECT id, nid, did, ord, type, queue, due, odid FROM cards ORDER BY nid, ord")]
-    decks = {_anki_id(did, f"{path}: deck id"): name for did, name in decks.items()}
-    for card in cards:
-        card["did"] = _anki_id(card["did"], f"{path}: card {card['id']} did")
-        card["odid"] = 0 if card["odid"] is None else _anki_id(card["odid"], f"{path}: card {card['id']} odid")
-        # A card in a filtered deck lives in odid; that is its real deck.
-        card["home"] = card["odid"] or card["did"]
-    revlog: dict[int, list[dict]] = {}
-    for rid, cid, ease, ivl, ms, rtype in conn.execute("SELECT id, cid, ease, ivl, time, type FROM revlog ORDER BY id"):
-        revlog.setdefault(cid, []).append({"id": rid, "ease": ease, "ivl": ivl, "time": ms, "type": rtype})
-    conn.close()
+    try:
+        conn.deserialize(data)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        note_types, decks = _schema18_models(conn) if "notetypes" in tables else _legacy_models(conn)
+        notes = {nid: {"id": nid, "mid": mid, "fields": flds.split("\x1f"), "tags": tags.split()}
+                 for nid, mid, flds, tags in conn.execute("SELECT id, mid, flds, tags FROM notes")}
+        cards: list[dict[str, Any]] = [dict(zip(("id", "nid", "did", "ord", "type", "queue", "due", "odid"), r))
+                 for r in conn.execute("SELECT id, nid, did, ord, type, queue, due, odid FROM cards ORDER BY nid, ord")]
+        decks = {_anki_id(did, f"{path}: deck id"): name for did, name in decks.items()}
+        for card in cards:
+            card["did"] = _anki_id(card["did"], f"{path}: card {card['id']} did")
+            card["odid"] = 0 if card["odid"] is None else _anki_id(card["odid"], f"{path}: card {card['id']} odid")
+            # A card in a filtered deck lives in odid; that is its real deck.
+            card["home"] = card["odid"] or card["did"]
+        revlog: dict[int, list[dict]] = {}
+        for rid, cid, ease, ivl, ms, rtype in conn.execute("SELECT id, cid, ease, ivl, time, type FROM revlog ORDER BY id"):
+            revlog.setdefault(cid, []).append({"id": rid, "ease": ease, "ivl": ivl, "time": ms, "type": rtype})
+    except sqlite3.Error as error:
+        zf.close()
+        raise ApkgError(f"cannot read {member}: {error}") from error
+    except ApkgError:
+        zf.close()
+        raise
+    finally:
+        conn.close()
     from .manifest import sha256_file
     digest = sha256_file(path)
     return Collection(note_types, decks, notes, cards, revlog, _media_map(zf), zf, digest, member)
@@ -550,16 +579,23 @@ class Converter:
         self.used_media: dict[str, str] = {}
         self.missing_media: set[str] = set()
         self.warnings: list[str] = []
+        self.omitted_media_warnings = 0
         self.home: dict[str, int | None] = {}  # external_key -> Anki deck id the card lives in
         self.checked: dict[str, str | None] = {}  # zip member -> why unusable (None = ok); names can share a member
         self.budget = DecodeBudget(MAX_MEDIA_CHECK_BYTES)
+        self.cloze_budget = ClozeExpansionBudget()
+        self.member_work: dict[str, int] = {}  # Verified cost of decoding each usable member once.
 
-    def _check_member(self, member: str, name: str) -> str | None:
+    def _check_member(self, member: str) -> str | None:
+        before = self.budget.left
         try:
-            empty = not _read_member(self.col.zip, member, MAX_MEDIA_BYTES, f"media file {name}", self.budget)
+            empty = not _read_member(self.col.zip, member, MAX_MEDIA_BYTES, "media file", self.budget)
         except (ApkgError, KeyError) as error:
-            return str(error)
-        return f"media file {name} is empty" if empty else None
+            return str(error)[:256]
+        if empty:
+            return "media file is empty"
+        self.member_work[member] = before - self.budget.left
+        return None
 
     def _media_block(self, kind: str, name: str, autoplay: bool | None = None) -> dict | None:
         if name in self.missing_media or "/" in name or "\\" in name or name.startswith(".") or name not in self.col.media:
@@ -570,12 +606,15 @@ class Converter:
             try:
                 mime_for(name)
                 if member not in self.checked:
-                    self.checked[member] = self._check_member(member, name)
+                    self.checked[member] = self._check_member(member)
                 if self.checked[member]:
                     raise ApkgError(self.checked[member])
             except (ManifestError, ApkgError) as error:
                 self.missing_media.add(name)
-                self.warnings.append(f"dropped media {name}: {error}")
+                if len(self.warnings) < 50:
+                    self.warnings.append(f"dropped media {short_text(name)}: {short_text(str(error))}")
+                else:
+                    self.omitted_media_warnings += 1
                 return None
         self.used_media[name] = self.col.media[name]
         block: dict[str, Any] = {"type": kind, "filename": "media/" + name}
@@ -701,21 +740,27 @@ class Converter:
         front_extra = [*media, *self.field_blocks(plan, note, front_names)]
         back_extra = drop_front_repeats(
             self.field_blocks(plan, note, back_names, repeat=set(front_names)), front_extra, keep_if_empty=False)
+        if max(len(front_extra), len(back_extra)) >= MAX_BLOCKS:
+            raise ApkgError(f"cloze face has more than {MAX_BLOCKS} blocks")
+        definition = ""
+        if plan.definition != name and plan.definition in plan.nt.fields:
+            definition = strip_html(note["fields"][plan.nt.fields.index(plan.definition)])
+        context = cloze_plain(text)
         out = []
         for n in indexes:
             card = by_ord.get(n - 1)
             cloze = {"type": "cloze", "text": text, "index": n, **({"lang": plan.lang} if plan.lang else {})}
             answers, hints = cloze_answers(text, n)
             base = {"external_key": f"anki:{note['id']}:c{n}", "kind": "cloze", "term": " / ".join(answers),
-                    "definition": (strip_html(note["fields"][plan.nt.fields.index(plan.definition)])
-                                   if plan.definition != name and plan.definition in plan.nt.fields else "")
-                    or " / ".join(hints) or " / ".join(answers),
-                    "context": cloze_plain(text), "source": self.source(plan, card or (anki_cards[0] if anki_cards else None)),
+                    "definition": definition or " / ".join(hints) or " / ".join(answers),
+                    "context": context, "source": self.source(plan, card or (anki_cards[0] if anki_cards else None)),
                     # The back repeats the cloze (the app shows it once, answered); the front's media is not repeated.
                     "front": [cloze, *front_extra], "back": [cloze, *back_extra]}
             if plan.lang:
                 base["lang"] = plan.lang
-            out.append((self._finish(base, card), card))
+            finished = self._finish(base, card)
+            self.cloze_budget.charge(finished)
+            out.append((finished, card))
         return out
 
 
@@ -771,7 +816,11 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
     col = read_apkg(path)
     plans = plan_types(col, mapping or {})
     conv = Converter(col, plans)
-    items = sorted(conv.convert(), key=order_key)
+    try:
+        items = sorted(conv.convert(), key=order_key)
+    except CliError:
+        col.zip.close()
+        raise
     if not items:
         col.zip.close()
         reason = next((f": {w}" for w in conv.warnings if w.endswith("skipped")), "")
@@ -807,7 +856,7 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
             "manifest": {"batch_id": base_batch if single else f"{base_batch}:{leaf_id}", "deck_id": leaf_id, "cards": cards},
         })
     report = {"manifests": manifests, "manifest": manifests[0]["manifest"] if single else None, "decks": decks,
-              "plans": plans, "warnings": conv.warnings, "missing_media": sorted(conv.missing_media),
+              "plans": plans, "warnings": conv.warnings, "omitted_media_warnings": conv.omitted_media_warnings, "missing_media": sorted(conv.missing_media),
               "media": sorted(conv.used_media), "collection": col.collection_name}
     if write:
         out = Path(out_dir)
@@ -825,13 +874,18 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
         if stale:
             col.zip.close()
             raise ApkgError(f"{out_dir}: contains stale manifests {', '.join(sorted(stale))}; use a fresh --out directory")
+        # Include intermediate ZIP and zstd work for every alias, before creating output.
+        write_budget = DecodeBudget(MAX_MEDIA_CHECK_BYTES)
+        if sum(conv.member_work[member] for member in conv.used_media.values()) > write_budget.left:
+            col.zip.close()
+            raise ApkgError("writing media aliases exceeds the media decode budget")
         (out / "media").mkdir(parents=True, exist_ok=True)
         media_budget = MAX_TOTAL_MEDIA_BYTES
         for name, member in conv.used_media.items():
             limit = min(MAX_MEDIA_FILE_BYTES, media_budget)
             what = f"media file {name}" if limit == MAX_MEDIA_FILE_BYTES else f"media file {name} (total media budget left)"
             try:
-                data = _read_member(col.zip, member, limit, what)
+                data = _read_member(col.zip, member, limit, what, write_budget)
             except ApkgError:
                 col.zip.close()
                 raise
@@ -848,51 +902,60 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
     return report
 
 
-def tree_lines(decks: list[dict], counts: dict[str, int]) -> list[str]:
+def _iter_tree_lines(decks: list[dict], counts: dict[str, int]) -> Iterator[str]:
     depth: dict[str, int] = {}
-    lines = []
     for d in decks:
         depth[d["id"]] = depth[d["parent"]] + 1 if d["parent"] else 0
         n = counts.get(d["id"], 0)
-        lines.append(f"  {'  ' * depth[d['id']]}{d['name']}  [{d['id']}]" + (f"  cards={n}" if n else ""))
-    return lines
+        yield f"  {'  ' * depth[d['id']]}{short_text(d['name'])}  [{d['id']}]" + (f"  cards={n}" if n else "")
 
 
-def preview_lines(report: dict) -> list[str]:
-    lines = [f"collection: {report['collection']}"]
+def tree_lines(decks: list[dict], counts: dict[str, int]) -> list[str]:
+    return list(_iter_tree_lines(decks, counts))
+
+
+def iter_preview_lines(report: dict) -> Iterator[str]:
+    preview_repr = reprlib.Repr(maxstring=512, maxlist=MAX_BLOCKS)
+    yield f"collection: {report['collection']}"
     for plan in report["plans"].values():
         if plan.notes == 0 and not plan.skip:
             continue
-        lines.append("")
-        lines.append(f"note type: {plan.nt.name}  kind={plan.kind}  notes={plan.notes}  cards={plan.cards}"
-                     + ("  (skipped by mapping)" if plan.skip else ""))
-        lines.append(f"  term={plan.term}  definition={plan.definition}  context={plan.context or '(term)'}"
-                     + (f"  lang={plan.lang}" if plan.lang else ""))
+        yield ""
+        yield (f"note type: {short_text(plan.nt.name)}  kind={plan.kind}  notes={plan.notes}  cards={plan.cards}"
+               + ("  (skipped by mapping)" if plan.skip else ""))
+        yield (f"  term={short_text(plan.term)}  definition={short_text(plan.definition)}"
+               f"  context={short_text(plan.context or '(term)')}"
+               + (f"  lang={short_text(plan.lang)}" if plan.lang else ""))
         for name in plan.nt.fields:
-            lines.append(f"  field {name!r:24} -> {plan.roles.get(name, 'text')}")
+            yield f"  field {preview_repr.repr(name):24} -> {plan.roles.get(name, 'text')}"
         if plan.nt.is_cloze:
-            lines.append(f"  cloze text field: {plan.cloze_text}; one card per {{{{cN::}}}}")
+            yield f"  cloze text field: {short_text(plan.cloze_text or '')}; one card per {{{{cN::}}}}"
         else:
             for tmpl in plan.nt.templates:
                 front, back = plan.faces.get(tmpl.ord, ([], []))
-                lines.append(f"  template {tmpl.ord} {tmpl.name!r}: front={front} back={back}")
-    lines.append("")
+                yield (f"  template {tmpl.ord} {preview_repr.repr(tmpl.name)}:"
+                       f" front={preview_repr.repr(front)} back={preview_repr.repr(back)}")
+    yield ""
     if report["decks"] is None:
-        lines.append(f"deck: {report['manifests'][0]['deck_id']} (all cards; the Anki deck tree is not used)")
+        yield f"deck: {report['manifests'][0]['deck_id']} (all cards; the Anki deck tree is not used)"
     else:
         counts = {m["deck_id"]: len(m["manifest"]["cards"]) for m in report["manifests"]}
-        lines.append(f"deck tree ({DECKS_FILE}, {len(report['decks'])} decks, {len(report['manifests'])} with cards):")
-        lines += tree_lines(report["decks"], counts)
+        yield f"deck tree ({DECKS_FILE}, {len(report['decks'])} decks, {len(report['manifests'])} with cards):"
+        yield from _iter_tree_lines(report["decks"], counts)
     cards = [c for m in report["manifests"] for c in m["manifest"]["cards"]]
     reviewed = sum(1 for c in cards if "state" in c)
-    lines.append("")
-    lines.append(f"total cards: {len(cards)} (with state: {reviewed}, new: {len(cards) - reviewed}, "
-                 f"history rows: {sum(len(c.get('history', [])) for c in cards)}, media files: {len(report['media'])})")
+    yield ""
+    yield (f"total cards: {len(cards)} (with state: {reviewed}, new: {len(cards) - reviewed}, "
+           f"history rows: {sum(len(c.get('history', [])) for c in cards)}, media files: {len(report['media'])})")
     if report["missing_media"]:
-        lines.append(f"missing media (dropped): {', '.join(report['missing_media'][:20])}"
-                     + (" …" if len(report["missing_media"]) > 20 else ""))
+        yield (f"missing media (dropped): {', '.join(short_text(name) for name in report['missing_media'][:20])}"
+               + (" …" if len(report["missing_media"]) > 20 else ""))
     for w in report["warnings"][:50]:
-        lines.append("warning: " + w)
-    if len(report["warnings"]) > 50:
-        lines.append(f"… {len(report['warnings']) - 50} more warnings")
-    return lines
+        yield "warning: " + short_text(w)
+    omitted = max(0, len(report["warnings"]) - 50) + report.get("omitted_media_warnings", 0)
+    if omitted:
+        yield f"… {omitted} more warnings"
+
+
+def preview_lines(report: dict) -> list[str]:
+    return list(iter_preview_lines(report))

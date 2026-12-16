@@ -4,22 +4,16 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
 from . import __version__, apkg, manifest as mf
+from .display import printable
 from .api import ApiError, CliError, Client, resolve, write_credentials
 
 SUSPEND_REASONS = ("too_easy", "too_hard", "not_interested", "agent", "import")
-# Control and bidi characters from an .apkg (media and deck names) would forge output lines or drive the terminal.
-UNSAFE_DISPLAY_RE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-
-
-def printable(text: str) -> str:
-    return UNSAFE_DISPLAY_RE.sub(lambda m: f"\\u{ord(m[0]):04x}", text)
 
 
 def out(obj) -> None:
@@ -476,7 +470,7 @@ def cmd_apkg(args) -> int:
         raise CliError("--deck must match [a-z0-9][a-z0-9_-]{0,63}")
     mapping = apkg.load_mapping(args.mapping)
     report = apkg.convert(args.file, args.deck, args.out, mapping, batch_id=args.batch_id, write=not args.preview)
-    for line in apkg.preview_lines(report):
+    for line in apkg.iter_preview_lines(report):
         print(printable(line))
     if args.preview:
         print("\npreview only: nothing written")
