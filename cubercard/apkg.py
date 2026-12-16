@@ -13,20 +13,20 @@ import hashlib
 import html
 import json
 import re
-import reprlib
 import sqlite3
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import AbstractSet, Any, Iterator, cast
+from typing import AbstractSet, Any, cast
 
 import zstandard
 
 from . import fsrs
 from .api import CliError
-from .display import short_text
+from .display import (iter_preview_lines as iter_preview_lines, preview_lines as preview_lines, short_text,
+                      tree_lines as tree_lines)
 from .manifest import (DECKS_FILE, KINDS, MAX_BLOCKS, MAX_CLOZE_INDEX, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, MAX_TEXT_CHARS,
                        TEXT_TYPES, ClozeExpansionBudget, ManifestError, cloze_answers, cloze_indexes, cloze_plain,
                        cloze_text_too_long, mime_for)
@@ -814,15 +814,16 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
     if write and deck_id and (Path(out_dir) / DECKS_FILE).exists():
         raise ApkgError(f"{out_dir}: contains {DECKS_FILE}; use a fresh --out directory with --deck")
     col = read_apkg(path)
+    with col.zip:
+        return _convert_collection(col, path, deck_id, out_dir, mapping, batch_id, write)
+
+
+def _convert_collection(col: Collection, path: str | Path, deck_id: str | None, out_dir: str | Path,
+                        mapping: dict | None, batch_id: str | None, write: bool) -> dict:
     plans = plan_types(col, mapping or {})
     conv = Converter(col, plans)
-    try:
-        items = sorted(conv.convert(), key=order_key)
-    except CliError:
-        col.zip.close()
-        raise
+    items = sorted(conv.convert(), key=order_key)
     if not items:
-        col.zip.close()
         reason = next((f": {w}" for w in conv.warnings if w.endswith("skipped")), "")
         raise ApkgError(f"{path}: no cards to import{reason}")
     base_batch = batch_id or f"anki:{col.source_sha256[:16]}"
@@ -864,7 +865,6 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
         for m in manifests:
             # Backstop: every manifest is a plain file name that lands directly inside --out.
             if Path(m["file"]).name != m["file"] or (out / m["file"]).resolve().parent != root:
-                col.zip.close()
                 raise ApkgError(f"unsafe manifest file name {m['file']!r} for deck {m['deck_id']!r}")
         expected = {m["file"] for m in manifests}
         existing = {p.name for p in out.glob("manifest-*.json")}
@@ -872,23 +872,17 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
             existing.add("manifest.json")
         stale = existing - expected
         if stale:
-            col.zip.close()
             raise ApkgError(f"{out_dir}: contains stale manifests {', '.join(sorted(stale))}; use a fresh --out directory")
         # Include intermediate ZIP and zstd work for every alias, before creating output.
         write_budget = DecodeBudget(MAX_MEDIA_CHECK_BYTES)
         if sum(conv.member_work[member] for member in conv.used_media.values()) > write_budget.left:
-            col.zip.close()
             raise ApkgError("writing media aliases exceeds the media decode budget")
         (out / "media").mkdir(parents=True, exist_ok=True)
         media_budget = MAX_TOTAL_MEDIA_BYTES
         for name, member in conv.used_media.items():
             limit = min(MAX_MEDIA_FILE_BYTES, media_budget)
             what = f"media file {name}" if limit == MAX_MEDIA_FILE_BYTES else f"media file {name} (total media budget left)"
-            try:
-                data = _read_member(col.zip, member, limit, what, write_budget)
-            except ApkgError:
-                col.zip.close()
-                raise
+            data = _read_member(col.zip, member, limit, what, write_budget)
             media_budget -= len(data)
             (out / "media" / name).write_bytes(data)
         for m in manifests:
@@ -898,64 +892,4 @@ def convert(path: str | Path, deck_id: str | None, out_dir: str | Path, mapping:
             report["decks_path"] = str(out / DECKS_FILE)
             Path(report["decks_path"]).write_text(json.dumps(decks, ensure_ascii=False, indent=2) + "\n")
         report["path"] = manifests[0]["path"] if single else None
-    col.zip.close()
     return report
-
-
-def _iter_tree_lines(decks: list[dict], counts: dict[str, int]) -> Iterator[str]:
-    depth: dict[str, int] = {}
-    for d in decks:
-        depth[d["id"]] = depth[d["parent"]] + 1 if d["parent"] else 0
-        n = counts.get(d["id"], 0)
-        yield f"  {'  ' * depth[d['id']]}{short_text(d['name'])}  [{d['id']}]" + (f"  cards={n}" if n else "")
-
-
-def tree_lines(decks: list[dict], counts: dict[str, int]) -> list[str]:
-    return list(_iter_tree_lines(decks, counts))
-
-
-def iter_preview_lines(report: dict) -> Iterator[str]:
-    preview_repr = reprlib.Repr(maxstring=512, maxlist=MAX_BLOCKS)
-    yield f"collection: {report['collection']}"
-    for plan in report["plans"].values():
-        if plan.notes == 0 and not plan.skip:
-            continue
-        yield ""
-        yield (f"note type: {short_text(plan.nt.name)}  kind={plan.kind}  notes={plan.notes}  cards={plan.cards}"
-               + ("  (skipped by mapping)" if plan.skip else ""))
-        yield (f"  term={short_text(plan.term)}  definition={short_text(plan.definition)}"
-               f"  context={short_text(plan.context or '(term)')}"
-               + (f"  lang={short_text(plan.lang)}" if plan.lang else ""))
-        for name in plan.nt.fields:
-            yield f"  field {preview_repr.repr(name):24} -> {plan.roles.get(name, 'text')}"
-        if plan.nt.is_cloze:
-            yield f"  cloze text field: {short_text(plan.cloze_text or '')}; one card per {{{{cN::}}}}"
-        else:
-            for tmpl in plan.nt.templates:
-                front, back = plan.faces.get(tmpl.ord, ([], []))
-                yield (f"  template {tmpl.ord} {preview_repr.repr(tmpl.name)}:"
-                       f" front={preview_repr.repr(front)} back={preview_repr.repr(back)}")
-    yield ""
-    if report["decks"] is None:
-        yield f"deck: {report['manifests'][0]['deck_id']} (all cards; the Anki deck tree is not used)"
-    else:
-        counts = {m["deck_id"]: len(m["manifest"]["cards"]) for m in report["manifests"]}
-        yield f"deck tree ({DECKS_FILE}, {len(report['decks'])} decks, {len(report['manifests'])} with cards):"
-        yield from _iter_tree_lines(report["decks"], counts)
-    cards = [c for m in report["manifests"] for c in m["manifest"]["cards"]]
-    reviewed = sum(1 for c in cards if "state" in c)
-    yield ""
-    yield (f"total cards: {len(cards)} (with state: {reviewed}, new: {len(cards) - reviewed}, "
-           f"history rows: {sum(len(c.get('history', [])) for c in cards)}, media files: {len(report['media'])})")
-    if report["missing_media"]:
-        yield (f"missing media (dropped): {', '.join(short_text(name) for name in report['missing_media'][:20])}"
-               + (" …" if len(report["missing_media"]) > 20 else ""))
-    for w in report["warnings"][:50]:
-        yield "warning: " + short_text(w)
-    omitted = max(0, len(report["warnings"]) - 50) + report.get("omitted_media_warnings", 0)
-    if omitted:
-        yield f"… {omitted} more warnings"
-
-
-def preview_lines(report: dict) -> list[str]:
-    return list(iter_preview_lines(report))
