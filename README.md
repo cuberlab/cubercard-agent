@@ -32,7 +32,7 @@ key 存在 `~/.config/cubercard/credentials`（權限 600，有設 `XDG_CONFIG_H
 
 每個指令都有 `--help`。server 回錯誤時，CLI 原文印出 `error` 代碼與 `detail`，結束碼 1；本機檔案或參數錯誤結束碼 2。
 
-匯入預覽、牌組與媒體名稱的文字顯示，以及本機錯誤訊息，會把控制字元、換行和雙向文字控制符號顯示為 `\uXXXX`。例如名稱中的換行會顯示為 `\u000a`。人類可讀輸出會先截短過長的名稱與預覽列，再跳脫控制字元。檔名、API 傳值和 `--json` 的資料保留原值。
+匯入預覽、牌組與媒體名稱的文字顯示，以及本機錯誤訊息，會把控制字元、換行和雙向文字控制符號顯示為 `\uXXXX`。例如名稱中的換行會顯示為 `\u000a`。人類可讀輸出會先截短再跳脫控制字元：名稱、表格欄位、預覽列與本機錯誤訊息最多保留 2,048 個字元，截掉時結尾加 `…`（匯入預覽的欄位與模板名稱最多 512 個字元，中間以 `...` 省略）。檔名、API 傳值和 `--json` 的資料保留原值。
 
 ### `auth`：存 key
 
@@ -135,7 +135,7 @@ cubercard create --manifest french-import/manifest.json
 - 重新送出原本的 manifest 可安全重試。升級轉檔器或修改 mapping 後重新轉同一份 `.apkg`，卡面可能改變；0.2.2 修正的輸入答案與 cloze 正反面會出現這種差異。既有卡的不同內容仍回 `content_conflict`，保留進度；先比對差異，再用 `cards update` 修改指定卡片。
 - 讀 `.apkg` 內的 `collection.anki21b`（新版 zstd 格式）、`collection.anki21` 或 `collection.anki2`。
 - 每個欄位變成文字 block：預設第一個欄位當 `term`／`title`、第二個當 `definition`／`translation`、其餘 `text`；正反面依卡片模板引用了哪些欄位決定。`[sound:x]` 變 `audio`（影片副檔名變 `video`）、`<img src>` 變 `image`，其他 HTML 去掉。
-- Cloze note 的 `{{cN::答案}}` 每個不同的編號各產生一張 `kind: cloze` 卡，`external_key` 為 `anki:<note_id>:c<N>`。只展開 1–99 的編號，超出範圍的編號會略過並警告。若整段 cloze 文字超過 10,000 個 UTF-16 單位，則略過整筆 note 並警告。
+- Cloze note 的 `{{cN::答案}}` 每個不同的編號各產生一張 `kind: cloze` 卡，`external_key` 為 `anki:<note_id>:c<N>`。只展開 1–99 的編號，超出範圍的編號會略過並警告。若整段 cloze 文字超過 10,000 個 UTF-16 單位，則略過整筆 note 並警告。附加欄位讓 cloze 卡任一面超過 50 個 block 時，轉換會在寫檔前停止。
 - 挖空內換行轉成空格，額外提示與媒體依模板或 mapping 的正反面配置。一般卡的 `external_key` 為 `anki:<note_id>:<ord>`。輸入答案卡型的正面略過輸入框，背面保留答案。
 - 每張卡的 revlog 變成 `history[]`，並用 FSRS-5（與 app 相同參數）重播出 `state`；新卡維持新卡，順序沿用 Anki；Anki 暫停的卡匯入後也是暫停。
 - 媒體解到 `--out/media/`（所有 manifest 共用）。用 `--preview` 可先看欄位對應、卡數、牌組和警告，不寫檔。整份都沒有可匯入的卡片時，轉換會在寫檔前停止，保留原有的 manifest。

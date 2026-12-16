@@ -25,8 +25,7 @@ import zstandard
 
 from . import fsrs
 from .api import CliError
-from .display import (iter_preview_lines as iter_preview_lines, preview_lines as preview_lines, short_text,
-                      tree_lines as tree_lines)
+from .display import iter_preview_lines as iter_preview_lines, preview_lines as preview_lines, short_text
 from .manifest import (DECKS_FILE, KINDS, MAX_BLOCKS, MAX_CLOZE_INDEX, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, MAX_TEXT_CHARS,
                        TEXT_TYPES, ClozeExpansionBudget, ManifestError, cloze_answers, cloze_indexes, cloze_plain,
                        cloze_text_too_long, mime_for)

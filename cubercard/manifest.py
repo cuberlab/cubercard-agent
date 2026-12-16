@@ -7,7 +7,6 @@ are caught before any upload. Input media blocks name a local ``filename``
 """
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import math
@@ -210,7 +209,7 @@ class ClozeExpansionBudget:
             raise ManifestError("expanded cloze cards exceed the import size budget")
 
 
-def _iter_cloze_notes(cards: list[Any], *, copy_expanded: bool = False) -> Iterator[Any]:
+def _iter_cloze_notes(cards: list[Any]) -> Iterator[Any]:
     """A ``kind: cloze`` entry whose cloze blocks have no ``index`` is a note: one card per cN."""
     budget = ClozeExpansionBudget()
     for i, raw in enumerate(cards):
@@ -261,11 +260,11 @@ def _iter_cloze_notes(cards: list[Any], *, copy_expanded: bool = False) -> Itera
             card.setdefault("definition", " / ".join(hints) or " / ".join(answers))
             card.setdefault("context", context)
             budget.charge(card)
-            yield copy.deepcopy(card) if copy_expanded else card
+            yield card
 
 
 def expand_cloze_notes(cards: list[Any]) -> list[Any]:
-    return list(_iter_cloze_notes(cards, copy_expanded=True))
+    return list(_iter_cloze_notes(cards))
 
 
 # ---------------------------------------------------------------- validation

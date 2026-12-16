@@ -28,10 +28,6 @@ def _iter_tree_lines(decks: list[dict], counts: dict[str, int]) -> Iterator[str]
         yield f"  {'  ' * depth[d['id']]}{short_text(d['name'])}  [{d['id']}]" + (f"  cards={n}" if n else "")
 
 
-def tree_lines(decks: list[dict], counts: dict[str, int]) -> list[str]:
-    return list(_iter_tree_lines(decks, counts))
-
-
 def iter_preview_lines(report: dict) -> Iterator[str]:
     preview_repr = reprlib.Repr(maxstring=512, maxlist=MAX_BLOCKS)
     yield f"collection: {report['collection']}"
