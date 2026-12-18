@@ -29,7 +29,7 @@ def test_required_card_fields(field):
         mf.prepare(manifest(c), None)
 
 
-@pytest.mark.parametrize("field,value", [("batch_id", ""), ("deck_id", "Bad Deck"), ("cards", [])])
+@pytest.mark.parametrize("field,value", [("batch_id", ""), ("deck_id", "Bad Deck"), ("deck_id", "deck\n"), ("cards", [])])
 def test_required_manifest_fields(field, value):
     m = manifest(card())
     m[field] = value

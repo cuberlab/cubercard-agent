@@ -268,7 +268,7 @@ def cmd_create(args) -> int:
         print(f"decks: {decks_path} ({len(deck_entries)} decks)")
     if args.dry_run:
         for i, b in enumerate(batches, 1):
-            print(f"  batch {i}/{len(batches)} {b['batch_id']}: {len(b['cards'])} cards")
+            print(f"  batch {i}/{len(batches)} {printable(b['batch_id'])}: {len(b['cards'])} cards")
         _, key = resolve()
         if key:
             client = Client.from_env()
@@ -296,17 +296,18 @@ def cmd_create(args) -> int:
         print(f"media: {uploaded} uploaded, {present} already present")
         totals = {"created": 0, "existing": 0}
         for i, batch in enumerate(batches, 1):
+            batch_label = printable(batch["batch_id"])
             try:
                 res = client.batch(batch)
             except ApiError as error:
-                print(f"batch {i}/{len(batches)} ({batch['batch_id']}, {len(batch['cards'])} cards) failed; "
+                print(f"batch {i}/{len(batches)} ({batch_label}, {len(batch['cards'])} cards) failed; "
                       f"earlier batches are saved, rerun is safe", file=sys.stderr)
                 raise error
             for card in res["cards"]:
-                print(f"{card['status']:8} {card['external_key']}  {card['id']}")
+                print(f"{printable(card['status']):8} {printable(card['external_key'])}  {printable(card['id'])}")
             totals["created"] += res["created"]
             totals["existing"] += res["existing"]
-            print(f"batch {i}/{len(batches)} {batch['batch_id']}: created {res['created']}, existing {res['existing']}"
+            print(f"batch {i}/{len(batches)} {batch_label}: created {res['created']}, existing {res['existing']}"
                   f"{', replay' if res.get('replay') else ''}, history rows {res.get('history_inserted', 0)}")
         print(f"done: created {totals['created']}, existing {totals['existing']}")
     finally:
@@ -619,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             client.close()
     except ApiError as error:
-        print(f"error: {error.method} {error.path} → {error.describe()}", file=sys.stderr)
+        print(f"error: {printable(error.method)} {printable(error.path)} → {error.describe(printable)}", file=sys.stderr)
         return 1
     except CliError as error:
         print(f"error: {printable(str(error))}", file=sys.stderr)

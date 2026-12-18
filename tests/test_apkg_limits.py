@@ -228,6 +228,46 @@ def test_sqlite_errors_use_cli_diagnostic(tmp_path, monkeypatch, capsys):
     assert r"field\u000aname" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("fmt", ["legacy", "new"])
+@pytest.mark.parametrize("limit", ["MAX_QUERY_ROWS", "MAX_QUERY_BYTES", "MAX_QUERY_STEPS"])
+def test_collection_query_budget_stops_normal_fixture_at_low_limit(tmp_path, monkeypatch, fmt, limit):
+    path = fx.build(tmp_path, fmt)
+    monkeypatch.setattr(apkg, limit, 1)
+    out = tmp_path / "out"
+    with pytest.raises(apkg.ApkgError, match="limit|interrupted"):
+        apkg.convert(path, "french", out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("limit,maximum", [("MAX_QUERY_ROWS", 1), ("MAX_QUERY_BYTES", 700)])
+def test_query_results_share_budget_across_statements(monkeypatch, limit, maximum):
+    monkeypatch.setattr(apkg, limit, maximum)
+    conn = sqlite3.connect(":memory:")
+    try:
+        apkg._limit_collection_queries(conn)
+        assert conn.execute("SELECT ?", (b"a" * 400,)).fetchone()[0] == b"a" * 400
+        with pytest.raises(apkg.ApkgError, match="result exceeds"):
+            conn.execute("SELECT ?", (b"b" * 400,)).fetchone()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("change, error", [
+    ("ALTER TABLE notes RENAME TO stored_notes; CREATE VIEW notes AS SELECT * FROM stored_notes", "ordinary table"),
+    ("ALTER TABLE notes ADD COLUMN derived INT GENERATED ALWAYS AS (id + 1)", "generated or hidden columns"),
+])
+def test_collection_reads_only_ordinary_tables(tmp_path, change, error):
+    path = fx.build(tmp_path)
+    entries = _entries(path)
+    with sqlite3.connect(":memory:") as conn:
+        conn.deserialize(entries["collection.anki2"])
+        conn.executescript(change)
+        entries["collection.anki2"] = conn.serialize()
+    _rewrite(path, entries)
+    with pytest.raises(apkg.ApkgError, match=error):
+        apkg.convert(path, "french", tmp_path / "out", write=False)
+
+
 def test_preview_bounds_text_before_escaping(monkeypatch):
     monkeypatch.setattr(display, "MAX_DISPLAY_CHARS", 4)
     assert cli.printable("\n" * 5) == r"\u000a" * 4 + "…"
@@ -271,6 +311,60 @@ def test_preview_counts_warnings_beyond_retention_limit(tmp_path, monkeypatch):
     assert len(report["warnings"]) == 50
     assert report["omitted_media_warnings"] == 2
     assert apkg.preview_lines(report)[-1] == "… 2 more warnings"
+
+
+def test_non_media_warnings_share_limit_and_clip_archive_labels(tmp_path, monkeypatch):
+    monkeypatch.setattr(fx, "CLOZE_TEXT", "no deletions")
+    col = apkg.read_apkg(fx.build(tmp_path))
+    with col.zip:
+        label = "archive field"
+        col.note_types[fx.CLOZE_MID].fields[0] = label
+        for nid in range(51):
+            col.notes[nid] = dict(col.notes[fx.CLOZE_NID], id=nid)
+        monkeypatch.setattr(display, "MAX_DISPLAY_CHARS", 8)
+        conv = apkg.Converter(col, apkg.plan_types(col, {}))
+        conv.convert()
+        assert len(conv.warnings) == 50
+        assert conv.omitted_warnings == 2
+        assert all(label not in warning for warning in conv.warnings)
+
+
+def test_cloze_stops_building_face_at_first_excess_block(tmp_path, monkeypatch):
+    col = apkg.read_apkg(fx.build(tmp_path))
+    with col.zip:
+        plan = apkg.plan_types(col, {})[fx.CLOZE_MID]
+        conv = apkg.Converter(col, {fx.CLOZE_MID: plan})
+        monkeypatch.setattr(apkg, "MAX_BLOCKS", 2)
+        seen = []
+
+        def media(kind, filename, autoplay=None):
+            seen.append(filename)
+            return {"type": kind, "filename": filename}
+
+        monkeypatch.setattr(conv, "_media_block", media)
+        note = dict(col.notes[fx.CLOZE_NID], fields=["{{c1::term}}", "[sound:a.mp3][sound:b.mp3][sound:c.mp3]"])
+        with pytest.raises(apkg.ApkgError, match="more than 2 blocks"):
+            conv._cloze(plan, note, [])
+        assert seen == ["a.mp3", "b.mp3"]
+
+
+def test_cloze_rejects_ambiguous_field_names(tmp_path):
+    col = apkg.read_apkg(fx.build(tmp_path))
+    with col.zip:
+        col.note_types[fx.CLOZE_MID].fields.append("Back Extra")
+        with pytest.raises(apkg.ApkgError, match="duplicate field names"):
+            apkg.plan_types(col, {})
+
+
+def test_cloze_exact_face_limit_accounts_for_front_repeats(tmp_path, monkeypatch):
+    monkeypatch.setattr(apkg, "MAX_BLOCKS", 2)
+    monkeypatch.setattr(fx, "CLOZE_EXTRA", "plain text")
+    monkeypatch.setattr(fx, "CLOZE_TEXT", "{{c1::term}}")
+    mapping = {"note_types": {"Cloze": {"front": ["Text", "Back Extra"], "back": ["Back Extra"]}}}
+    report = apkg.convert(fx.build(tmp_path), "french", tmp_path, mapping, write=False)
+    cloze, = [card for card in report["manifest"]["cards"] if card.get("kind") == "cloze"]
+    assert len(cloze["front"]) == 2
+    assert len(cloze["back"]) == 1
 
 
 def test_write_preflights_work_for_every_alias(tmp_path, monkeypatch):

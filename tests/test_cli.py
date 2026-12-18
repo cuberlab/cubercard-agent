@@ -122,6 +122,35 @@ def test_create_uploads_missing_media_then_batches_and_stops_on_failure(server, 
     assert [c.method for c in calls] == ["POST", "PUT", "POST", "POST"]
 
 
+def test_create_displays_escaped_identifiers_and_sends_originals(server, tmp_path, capsys):
+    path = tmp_path / "m.json"
+    batch_id, key = "week\n1", "word\u202e1"
+    card = {"external_key": key, "term": "t", "definition": "d", "context": "c", "source": "s",
+            "front": [{"type": "title", "text": "t"}], "back": [{"type": "text", "text": "d"}]}
+    path.write_text(json.dumps({"batch_id": batch_id, "deck_id": "deck", "cards": [card]}))
+
+    def handle(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"decks": []})
+        body = json.loads(request.content)
+        assert body["batch_id"] == batch_id and body["cards"][0]["external_key"] == key
+        return httpx.Response(201, json={"created": 1, "existing": 0,
+                                         "cards": [{"status": "created", "id": "c_1", "external_key": key}]})
+
+    server(handle)
+    args = ["create", "--manifest", str(path)]
+    for flags in (["--dry-run"], []):
+        assert cli.main(args + flags) == 0
+        out = capsys.readouterr().out
+        assert batch_id not in out and r"week\u000a1" in out
+        if not flags:
+            assert key not in out and r"word\u202e1" in out
+    server(lambda request: httpx.Response(409, json={"error": "batch_conflict", "detail": batch_id}))
+    assert cli.main(args) == 1
+    err = capsys.readouterr().err
+    assert batch_id not in err and r"week\u000a1" in err
+
+
 def test_429_retries_short_waits_only(server, monkeypatch, capsys):
     monkeypatch.setattr(api.time, "sleep", lambda s: None)
     replies = [httpx.Response(429, headers={"Retry-After": "3"}, json={"error": "rate_limited", "detail": "300/min"}),

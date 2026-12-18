@@ -66,7 +66,7 @@ def iter_preview_lines(report: dict) -> Iterator[str]:
                + (" …" if len(report["missing_media"]) > 20 else ""))
     for w in report["warnings"][:50]:
         yield "warning: " + short_text(w)
-    omitted = max(0, len(report["warnings"]) - 50) + report.get("omitted_media_warnings", 0)
+    omitted = max(0, len(report["warnings"]) - 50) + report.get("omitted_warnings", report.get("omitted_media_warnings", 0))
     if omitted:
         yield f"… {omitted} more warnings"
 

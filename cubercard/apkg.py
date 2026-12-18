@@ -14,10 +14,14 @@ import html
 import json
 import re
 import sqlite3
+import sys
 import zipfile
 import zlib
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import chain
+from operator import itemgetter
 from pathlib import Path
 from typing import AbstractSet, Any, cast
 
@@ -50,6 +54,9 @@ BLOCK_ROLES = set(TEXT_TYPES) | {"skip"}
 MAPPING_KEYS = {"kind", "lang", "term", "definition", "context", "source", "blocks", "front", "back", "templates", "skip"}
 # Decompression bounds: a small .apkg must not expand into unbounded memory or disk.
 MAX_COLLECTION_BYTES = 1 << 30  # 1 GiB uncompressed collection database
+MAX_QUERY_ROWS = 1_000_000
+MAX_QUERY_BYTES = 1 << 30  # Total size of SQLite result tuples and their values.
+MAX_QUERY_STEPS = 100_000_000  # SQLite VM instructions across collection reads.
 MAX_MEDIA_INDEX_BYTES = 64 << 20  # 64 MiB uncompressed ``media`` index
 MAX_MEDIA_FILE_BYTES = 256 << 20  # 256 MiB per uncompressed media file
 MAX_TOTAL_MEDIA_BYTES = 4 << 30  # 4 GiB of media written by one conversion
@@ -232,9 +239,11 @@ def _schema18_models(conn) -> tuple[dict[int, NoteType], dict[int, str]]:
     types = {}
     for ntid, name, config in conn.execute("SELECT id, name, config FROM notetypes"):
         kind = proto_fields(config or b"").get(1, [0])[0]
-        fields = [r[0] for r in conn.execute("SELECT name FROM fields WHERE ntid = ? ORDER BY ord", (ntid,))]
+        fields_query = conn.execute("SELECT ord, name FROM fields WHERE ntid = ?", (ntid,))
+        fields = [name for _, name in sorted(fields_query, key=itemgetter(0))]
         tmpls = []
-        for ord_, tname, tconfig in conn.execute("SELECT ord, name, config FROM templates WHERE ntid = ? ORDER BY ord", (ntid,)):
+        templates = conn.execute("SELECT ord, name, config FROM templates WHERE ntid = ?", (ntid,))
+        for ord_, tname, tconfig in sorted(templates, key=itemgetter(0)):
             if not isinstance(ord_, int):
                 raise ApkgError("template ordinal must be an integer")
             f = proto_fields(tconfig or b"")
@@ -254,6 +263,49 @@ def _anki_id(value: Any, what: str) -> int:
     return value
 
 
+def _limit_collection_queries(conn: sqlite3.Connection) -> None:
+    rows_left, bytes_left = MAX_QUERY_ROWS, MAX_QUERY_BYTES
+    steps_left = MAX_QUERY_STEPS
+    interval = max(1, min(1000, steps_left))
+
+    def interrupt():
+        nonlocal steps_left
+        steps_left -= interval
+        return steps_left <= 0
+
+    def account_row(cursor, row):
+        nonlocal rows_left, bytes_left
+        rows_left -= 1
+        bytes_left -= sys.getsizeof(row) + sum(map(sys.getsizeof, row))
+        if rows_left < 0 or bytes_left < 0:
+            raise ApkgError("collection query result exceeds the import limit")
+        return row
+
+    conn.set_progress_handler(interrupt, interval)
+    conn.row_factory = account_row
+    conn.execute("PRAGMA trusted_schema = OFF")
+
+
+def _uses_schema18(conn: sqlite3.Connection) -> bool:
+    # sqlite_master works on older SQLite builds too. A stored table has its own
+    # b-tree and canonical CREATE TABLE text; views and virtual tables do not.
+    tables = dict(conn.execute("""
+        SELECT lower(name), type = 'table' AND rootpage > 0 AND sql LIKE 'CREATE TABLE %'
+          FROM main.sqlite_master
+         WHERE name COLLATE NOCASE IN ('notes','cards','revlog','notetypes','fields','templates','decks','col')
+    """))
+    modern = "notetypes" in tables
+    required = ["notes", "cards", "revlog"]
+    required.extend(["notetypes", "fields", "templates", "decks"] if modern else ["col"])
+    for name in required:
+        if not tables.get(name):
+            raise ApkgError(f"collection requires an ordinary table named {name}")
+        # An ordinary table can still contain schema-defined expressions.
+        if any(column[6] for column in conn.execute(f"PRAGMA main.table_xinfo({name})")):
+            raise ApkgError(f"collection table {name} contains generated or hidden columns")
+    return modern
+
+
 def read_apkg(path: str | Path) -> Collection:
     path = Path(path)
     try:
@@ -268,12 +320,15 @@ def read_apkg(path: str | Path) -> Collection:
     conn = sqlite3.connect(":memory:")
     try:
         conn.deserialize(data)
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        note_types, decks = _schema18_models(conn) if "notetypes" in tables else _legacy_models(conn)
+        _limit_collection_queries(conn)
+        note_types, decks = _schema18_models(conn) if _uses_schema18(conn) else _legacy_models(conn)
         notes = {nid: {"id": nid, "mid": mid, "fields": flds.split("\x1f"), "tags": tags.split()}
                  for nid, mid, flds, tags in conn.execute("SELECT id, mid, flds, tags FROM notes")}
+        # Account for rows as they arrive, before sorting; a SQLite sorter can
+        # otherwise materialize the whole result before returning its first row.
         cards: list[dict[str, Any]] = [dict(zip(("id", "nid", "did", "ord", "type", "queue", "due", "odid"), r))
-                 for r in conn.execute("SELECT id, nid, did, ord, type, queue, due, odid FROM cards ORDER BY nid, ord")]
+                 for r in conn.execute("SELECT id, nid, did, ord, type, queue, due, odid FROM cards")]
+        cards.sort(key=itemgetter("nid", "ord"))
         decks = {_anki_id(did, f"{path}: deck id"): name for did, name in decks.items()}
         for card in cards:
             card["did"] = _anki_id(card["did"], f"{path}: card {card['id']} did")
@@ -281,9 +336,11 @@ def read_apkg(path: str | Path) -> Collection:
             # A card in a filtered deck lives in odid; that is its real deck.
             card["home"] = card["odid"] or card["did"]
         revlog: dict[int, list[dict]] = {}
-        for rid, cid, ease, ivl, ms, rtype in conn.execute("SELECT id, cid, ease, ivl, time, type FROM revlog ORDER BY id"):
+        for rid, cid, ease, ivl, ms, rtype in conn.execute("SELECT id, cid, ease, ivl, time, type FROM revlog"):
             revlog.setdefault(cid, []).append({"id": rid, "ease": ease, "ivl": ivl, "time": ms, "type": rtype})
-    except sqlite3.Error as error:
+        for history in revlog.values():
+            history.sort(key=itemgetter("id"))
+    except (sqlite3.Error, TypeError) as error:
         zf.close()
         raise ApkgError(f"cannot read {member}: {error}") from error
     except ApkgError:
@@ -347,29 +404,45 @@ def media_matches(value: str):
         pos = found[0]
 
 
-def extract_media(value: str) -> list[tuple[str, str]]:
-    """[(block_type, filename)] in order of appearance."""
-    out = []
+def _iter_media(value: str) -> Iterator[tuple[str, str]]:
     for _, _, group, raw in media_matches(value):
         if group == 1:
             name = html.unescape(raw.strip())
-            out.append(("video" if Path(name).suffix.lower() in VIDEO_EXT else "audio", name))
+            yield "video" if Path(name).suffix.lower() in VIDEO_EXT else "audio", name
         else:
             name = html.unescape(raw.strip())
             if name and not re.match(r"^(https?:|data:)", name, re.I):
-                out.append(("image", name))
-    return out
+                yield "image", name
+
+
+def extract_media(value: str) -> list[tuple[str, str]]:
+    """[(block_type, filename)] in order of appearance."""
+    return list(_iter_media(value))
+
+
+def _block_key(b: dict):
+    return tuple(sorted((k, json.dumps(v, ensure_ascii=False, sort_keys=True)) for k, v in b.items() if k != "autoplay"))
 
 
 def drop_front_repeats(back: list[dict], front: list[dict], *, keep_if_empty: bool = True) -> list[dict]:
     """Anki's ``{{FrontSide}}`` repeats the front on the back. Cuber Card keeps the front on screen when
     the answer is shown, so a back block whose content is already on the front is left out (autoplay
     does not count). A back that would become empty is kept as is, so the card still imports."""
-    def key(b: dict):
-        return tuple(sorted((k, json.dumps(v, ensure_ascii=False, sort_keys=True)) for k, v in b.items() if k != "autoplay"))
-    seen = {key(b) for b in front}
-    kept = [b for b in back if key(b) not in seen]
+    seen = {_block_key(b) for b in front}
+    kept = [b for b in back if _block_key(b) not in seen]
     return kept or (back if keep_if_empty else [])
+
+
+def _cloze_extras(blocks: Iterable[dict], front: Iterable[dict] = ()) -> list[dict]:
+    repeated = {_block_key(block) for block in front}
+    kept = []
+    for block in blocks:
+        if repeated and _block_key(block) in repeated:
+            continue
+        if len(kept) >= MAX_BLOCKS - 1:  # Reserve one block for the cloze text.
+            raise ApkgError(f"cloze face has more than {MAX_BLOCKS} blocks")
+        kept.append(block)
+    return kept
 
 
 def _sub_tags(pattern: re.Pattern, repl: str, text: str) -> str:
@@ -475,6 +548,7 @@ class TypePlan:
     context: str | None
     roles: dict[str, str]
     faces: dict[int, tuple[list[str], list[str]]]  # template ord -> (front fields, back fields)
+    field_indexes: dict[str, int]
     skip: bool = False
     cloze_text: str | None = None
     notes: int = 0
@@ -501,13 +575,18 @@ def plan_types(col: Collection, mapping: dict) -> dict[int, TypePlan]:
         raise ApkgError(f"mapping names unknown note type(s): {', '.join(unknown)}; present: {', '.join(sorted(by_name))}")
     plans = {}
     for nt in col.note_types.values():
+        field_indexes: dict[str, int] = {}
+        for index, name in enumerate(nt.fields):
+            field_indexes.setdefault(name, index)
+        if nt.is_cloze and len(field_indexes) != len(nt.fields):
+            raise ApkgError("cloze note type contains duplicate field names")
         cfg = configs.get(nt.name, {})
         bad_keys = sorted(set(cfg) - MAPPING_KEYS)
         if bad_keys:
             raise ApkgError(f"mapping {nt.name}: unknown key(s) {', '.join(bad_keys)}")
 
         def need_field(name, label):
-            if name is not None and name not in nt.fields:
+            if name is not None and name not in field_indexes:
                 raise ApkgError(f"mapping {nt.name}.{label}: no field named {name!r} (fields: {', '.join(nt.fields)})")
             return name
 
@@ -541,7 +620,7 @@ def plan_types(col: Collection, mapping: dict) -> dict[int, TypePlan]:
             for name in list(front) + list(back):
                 need_field(name, f"{tmpl.name}.front/back")
             faces[tmpl.ord] = (list(front), list(back))
-        plans[nt.id] = TypePlan(nt, kind, cfg.get("lang"), cfg.get("source"), term, definition, context, roles, faces,
+        plans[nt.id] = TypePlan(nt, kind, cfg.get("lang"), cfg.get("source"), term, definition, context, roles, faces, field_indexes,
                                 skip=bool(cfg.get("skip")), cloze_text=cloze_field(nt) if nt.is_cloze else None)
     return plans
 
@@ -578,12 +657,22 @@ class Converter:
         self.used_media: dict[str, str] = {}
         self.missing_media: set[str] = set()
         self.warnings: list[str] = []
+        self.omitted_warnings = 0
         self.omitted_media_warnings = 0
         self.home: dict[str, int | None] = {}  # external_key -> Anki deck id the card lives in
         self.checked: dict[str, str | None] = {}  # zip member -> why unusable (None = ok); names can share a member
         self.budget = DecodeBudget(MAX_MEDIA_CHECK_BYTES)
         self.cloze_budget = ClozeExpansionBudget()
         self.member_work: dict[str, int] = {}  # Verified cost of decoding each usable member once.
+
+    def warn(self, template: str, *values, media: bool = False) -> None:
+        if len(self.warnings) >= 50:
+            self.omitted_warnings += 1
+            if media:
+                self.omitted_media_warnings += 1
+            return
+        args = (short_text(v) if isinstance(v, str) else v for v in values)
+        self.warnings.append(short_text(template.format(*args)))
 
     def _check_member(self, member: str) -> str | None:
         before = self.budget.left
@@ -610,10 +699,7 @@ class Converter:
                     raise ApkgError(self.checked[member])
             except (ManifestError, ApkgError) as error:
                 self.missing_media.add(name)
-                if len(self.warnings) < 50:
-                    self.warnings.append(f"dropped media {short_text(name)}: {short_text(str(error))}")
-                else:
-                    self.omitted_media_warnings += 1
+                self.warn("dropped media {}: {}", name, str(error), media=True)
                 return None
         self.used_media[name] = self.col.media[name]
         block: dict[str, Any] = {"type": kind, "filename": "media/" + name}
@@ -621,26 +707,34 @@ class Converter:
             block["autoplay"] = autoplay
         return block
 
-    def field_blocks(self, plan: TypePlan, note: dict, names: list[str], *, repeat: AbstractSet[str] = frozenset()) -> list[dict]:
-        out = []
+    def _media_blocks(self, value: str, autoplay: bool | None = None) -> Iterator[dict]:
+        for kind, filename in _iter_media(value):
+            block = self._media_block(kind, filename, autoplay)
+            if block:
+                yield block
+
+    def _field_blocks(self, plan: TypePlan, note: dict, names: list[str], *, repeat: AbstractSet[str] = frozenset(),
+                      work: ClozeExpansionBudget | None = None) -> Iterator[dict]:
         for name in names:
             role = plan.roles.get(name, "text")
             if role in ("skip", "cloze"):
                 continue
-            value = note["fields"][plan.nt.fields.index(name)] if plan.nt.fields.index(name) < len(note["fields"]) else ""
+            index = plan.field_indexes[name]
+            value = note["fields"][index] if index < len(note["fields"]) else ""
+            if work is not None:
+                work.charge({"value": value, "lang": plan.lang})
             text = strip_html(value)
             if text:
-                out.append({"type": role, "text": text, **({"lang": plan.lang} if plan.lang else {})})
-            for kind, filename in extract_media(value):
-                block = self._media_block(kind, filename, False if name in repeat else None)
-                if block:
-                    out.append(block)
-        return out
+                yield {"type": role, "text": text, **({"lang": plan.lang} if plan.lang else {})}
+            yield from self._media_blocks(value, False if name in repeat else None)
+
+    def field_blocks(self, plan: TypePlan, note: dict, names: list[str], *, repeat: AbstractSet[str] = frozenset()) -> list[dict]:
+        return list(self._field_blocks(plan, note, names, repeat=repeat))
 
     def field_text(self, plan: TypePlan, note: dict, name: str | None) -> str:
         if not name:
             return ""
-        i = plan.nt.fields.index(name)
+        i = plan.field_indexes[name]
         value = note["fields"][i] if i < len(note["fields"]) else ""
         text = strip_html(value)
         if not text:
@@ -683,7 +777,7 @@ class Converter:
             if state:
                 base["state"] = state
             elif anki_card["type"] != 0:
-                self.warnings.append(f"{base['external_key']}: Anki says reviewed but no graded revlog; imported as new")
+                self.warn("{}: Anki says reviewed but no graded revlog; imported as new", base["external_key"])
             if anki_card["queue"] == -1:
                 base["suspended"] = True
         return base
@@ -699,7 +793,7 @@ class Converter:
             if not front or not back:
                 while len(self.used_media) > media_count:
                     self.used_media.popitem()
-                self.warnings.append(f"{key}: {'front' if not front else 'back'} is empty after conversion; skipped")
+                self.warn("{}: {} is empty after conversion; skipped", key, "front" if not front else "back")
                 continue
             term = self.field_text(plan, note, plan.term) or "(empty)"
             base = {"external_key": key, "term": term,
@@ -715,35 +809,36 @@ class Converter:
 
     def _cloze(self, plan: TypePlan, note: dict, anki_cards: list[dict]) -> list:
         name = plan.cloze_text
-        value = note["fields"][plan.nt.fields.index(cast(str, name))]
+        value = note["fields"][plan.field_indexes[cast(str, name)]]
+        # Bound intermediate work even for fields that normalize to empty or are removed from the back.
+        face_work = ClozeExpansionBudget()
+        face_work.charge({"value": value})
         text = strip_html(value)
         # The API requires single-line deletions. Leave line breaks outside them intact.
         text = re.sub(r"\{\{c\d+::[^{}]*\}\}", lambda match: " ".join(match[0].splitlines()), text)
         if cloze_text_too_long(text):
-            self.warnings.append(f"anki:{note['id']}: cloze text is longer than {MAX_TEXT_CHARS} characters; skipped")
+            self.warn("anki:{}: cloze text is longer than {} characters; skipped", note["id"], MAX_TEXT_CHARS)
             return []
         indexes = cloze_indexes(text)
         if any(not 1 <= n <= MAX_CLOZE_INDEX for n in indexes):
-            self.warnings.append(f"anki:{note['id']}: cloze numbers outside 1–{MAX_CLOZE_INDEX} skipped")
+            self.warn("anki:{}: cloze numbers outside 1–{} skipped", note["id"], MAX_CLOZE_INDEX)
             indexes = [n for n in indexes if 1 <= n <= MAX_CLOZE_INDEX]
         elif not indexes:
-            self.warnings.append(f"anki:{note['id']}: cloze note has no {{{{cN::}}}} in {name!r}; skipped")
+            self.warn("anki:{}: cloze note has no {{{{cN::}}}} in {!r}; skipped", note["id"], name)
         if not indexes:
             return []
         by_ord = {c["ord"]: c for c in anki_cards}
         for c in anki_cards:
             if c["ord"] + 1 not in indexes:
-                self.warnings.append(f"anki:{note['id']}:c{c['ord'] + 1}: Anki card has no matching cloze in the text; skipped")
+                self.warn("anki:{}:c{}: Anki card has no matching cloze in the text; skipped", note["id"], c["ord"] + 1)
         front_names, back_names = plan.faces[plan.nt.templates[0].ord]
-        media = [b for b in (self._media_block(k, f) for k, f in extract_media(value)) if b]
-        front_extra = [*media, *self.field_blocks(plan, note, front_names)]
-        back_extra = drop_front_repeats(
-            self.field_blocks(plan, note, back_names, repeat=set(front_names)), front_extra, keep_if_empty=False)
-        if max(len(front_extra), len(back_extra)) >= MAX_BLOCKS:
-            raise ApkgError(f"cloze face has more than {MAX_BLOCKS} blocks")
+        front_fields = self._field_blocks(plan, note, front_names, work=face_work)
+        front_extra = _cloze_extras(chain(self._media_blocks(value), front_fields))
+        back_fields = self._field_blocks(plan, note, back_names, repeat=set(front_names), work=face_work)
+        back_extra = _cloze_extras(back_fields, front_extra)
         definition = ""
-        if plan.definition != name and plan.definition in plan.nt.fields:
-            definition = strip_html(note["fields"][plan.nt.fields.index(plan.definition)])
+        if plan.definition != name and plan.definition in plan.field_indexes:
+            definition = strip_html(note["fields"][plan.field_indexes[plan.definition]])
         context = cloze_plain(text)
         out = []
         for n in indexes:
@@ -846,7 +941,7 @@ def _convert_collection(col: Collection, path: str | Path, deck_id: str | None, 
                 depth += 1
                 parent = parents[parent]
             if depth > MAX_DECK_DEPTH:
-                conv.warnings.append(f"deck {d['id']} ({d['name']}) is level {depth}; the server allows {MAX_DECK_DEPTH}")
+                conv.warn("deck {} ({}) is level {}; the server allows {}", d["id"], d["name"], depth, MAX_DECK_DEPTH)
     single = len(groups) == 1
     manifests = []
     for leaf_id, cards in groups.items():
@@ -856,7 +951,8 @@ def _convert_collection(col: Collection, path: str | Path, deck_id: str | None, 
             "manifest": {"batch_id": base_batch if single else f"{base_batch}:{leaf_id}", "deck_id": leaf_id, "cards": cards},
         })
     report = {"manifests": manifests, "manifest": manifests[0]["manifest"] if single else None, "decks": decks,
-              "plans": plans, "warnings": conv.warnings, "omitted_media_warnings": conv.omitted_media_warnings, "missing_media": sorted(conv.missing_media),
+              "plans": plans, "warnings": conv.warnings, "omitted_warnings": conv.omitted_warnings,
+              "omitted_media_warnings": conv.omitted_media_warnings, "missing_media": sorted(conv.missing_media),
               "media": sorted(conv.used_media), "collection": col.collection_name}
     if write:
         out = Path(out_dir)

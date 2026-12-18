@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -46,11 +47,12 @@ class ApiError(Exception):
     def extra(self) -> dict:
         return {k: v for k, v in self.body.items() if k not in ("error", "detail")}
 
-    def describe(self) -> str:
-        line = f"HTTP {self.status} {self.code}: {self.detail}"
+    def describe(self, display: Callable[[str], str] = str) -> str:
+        line = f"HTTP {self.status} {display(self.code)}: {display(self.detail)}"
         extra = self.extra()
         if extra:
-            line += "\n" + json.dumps(extra, ensure_ascii=False, indent=2)
+            lines = json.dumps(extra, ensure_ascii=False, indent=2).split("\n")
+            line += "\n" + "\n".join(display(part) for part in lines)
         return line
 
 
