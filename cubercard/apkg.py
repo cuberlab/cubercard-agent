@@ -10,7 +10,6 @@ becomes ``history[]`` and FSRS replay of it becomes the initial ``state``.
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import re
 import sqlite3
@@ -29,6 +28,7 @@ import zstandard
 
 from . import fsrs
 from .api import CliError
+from .apkg_fields import extract_media, iter_media as _iter_media, media_matches as media_matches, strip_html
 from .display import iter_preview_lines as iter_preview_lines, preview_lines as preview_lines, short_text
 from .manifest import (DECKS_FILE, KINDS, MAX_BLOCKS, MAX_CLOZE_INDEX, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, MAX_TEXT_CHARS,
                        TEXT_TYPES, ClozeExpansionBudget, ManifestError, cloze_answers, cloze_indexes, cloze_plain,
@@ -36,19 +36,6 @@ from .manifest import (DECKS_FILE, KINDS, MAX_BLOCKS, MAX_CLOZE_INDEX, MAX_DECK_
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 COLLECTIONS = ("collection.anki21b", "collection.anki21", "collection.anki2")
-VIDEO_EXT = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mpg", ".mpeg"}
-SPECIAL_REFS = {"FrontSide", "Tags", "Deck", "Subdeck", "Card", "CardFlag", "Type", "CardID"}
-SOUND_RE = re.compile(r"\[sound:([^\]]+)\]")
-IMG_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))[^>]*>", re.I)
-MEDIA_RE = re.compile(SOUND_RE.pattern + "|" + IMG_RE.pattern, re.I)
-# MEDIA_RE spells out what media_matches finds; on untrusted fields the regex backtracks in cubic time
-# (an unterminated <img src=src=...), so the code walks the same matches in linear time instead.
-MEDIA_START_RE = re.compile(r"(\[sound:)|<img\b", re.I)
-SRC_RE = re.compile(r"\bsrc\s*=\s*", re.I)
-STYLE_OPEN_RE = re.compile(r"<(style|script)\b", re.I)
-STYLE_RE = re.compile(r"(?is)<(style|script)\b.*?</\1>")
-BLOCK_TAG_RE = re.compile(r"(?i)<br\s*/?>|</(div|p|li|tr|h[1-6])>|<(div|p|li|tr|h[1-6])\b[^>]*>")
-ANY_TAG_RE = re.compile(r"(?s)<[^>]*>")
 REF_RE = re.compile(r"\{\{([^{}]+)\}\}")
 BLOCK_ROLES = set(TEXT_TYPES) | {"skip"}
 MAPPING_KEYS = {"kind", "lang", "term", "definition", "context", "source", "blocks", "front", "back", "templates", "skip"}
@@ -355,71 +342,6 @@ def read_apkg(path: str | Path) -> Collection:
 
 # ---------------------------------------------------------------- field conversion
 
-def media_matches(value: str):
-    """MEDIA_RE.finditer as (start, end, group 1-4) in linear time. A failed start tells something about later
-    starts: no "]" after it means no later [sound: can close; an <img with no working src= before its first ">"
-    means no other <img before that ">" has one either, since a src= value does not depend on where the tag began."""
-    pos, n = 0, len(value)
-    last_gt, last_bracket = value.rfind(">"), value.rfind("]")
-    last_quote = {'"': value.rfind('"'), "'": value.rfind("'")}
-    img_from = 0  # <img starts before this cannot match
-    while (m := MEDIA_START_RE.search(value, pos)) is not None:
-        start = m.start()
-        if m.group(1):
-            close = value.find("]", m.end()) if m.end() <= last_bracket else -1
-            if close > m.end():
-                yield start, close + 1, 1, value[m.end():close]
-                pos = close + 1
-                continue
-            pos = start + 1
-            continue
-        if start < img_from:
-            pos = start + 1
-            continue
-        first_gt = value.find(">", m.end()) if m.end() <= last_gt else -1
-        if first_gt < 0:
-            img_from = n + 1
-            pos = start + 1
-            continue
-        found = None
-        for src in SRC_RE.finditer(value, m.end(), first_gt):
-            v = src.end()
-            quote = value[v] if v < n else ""
-            if quote in last_quote and last_quote[quote] > v:
-                close = value.find(quote, v + 1)
-                if close < last_gt:
-                    found = (value.find(">", close + 1) + 1, 2 if quote == '"' else 3, value[v + 1:close])
-                    break
-            if v < n and value[v] != ">" and not value[v].isspace():
-                run = v
-                while run < n and value[run] != ">" and not value[run].isspace():
-                    run += 1
-                found = (value.find(">", run) + 1, 4, value[v:run])
-                break
-        if found is None:
-            img_from = first_gt + 1
-            pos = start + 1
-            continue
-        yield start, found[0], found[1], found[2]
-        pos = found[0]
-
-
-def _iter_media(value: str) -> Iterator[tuple[str, str]]:
-    for _, _, group, raw in media_matches(value):
-        if group == 1:
-            name = html.unescape(raw.strip())
-            yield "video" if Path(name).suffix.lower() in VIDEO_EXT else "audio", name
-        else:
-            name = html.unescape(raw.strip())
-            if name and not re.match(r"^(https?:|data:)", name, re.I):
-                yield "image", name
-
-
-def extract_media(value: str) -> list[tuple[str, str]]:
-    """[(block_type, filename)] in order of appearance."""
-    return list(_iter_media(value))
-
-
 def _block_key(b: dict):
     return tuple(sorted((k, json.dumps(v, ensure_ascii=False, sort_keys=True)) for k, v in b.items() if k != "autoplay"))
 
@@ -443,45 +365,6 @@ def _cloze_extras(blocks: Iterable[dict], front: Iterable[dict] = ()) -> list[di
             raise ApkgError(f"cloze face has more than {MAX_BLOCKS} blocks")
         kept.append(block)
     return kept
-
-
-def _sub_tags(pattern: re.Pattern, repl: str, text: str) -> str:
-    """pattern.sub for a pattern whose matches end in ">": past the last ">" nothing can match, and before it every
-    start has a ">" ahead, so it never rescans to the end of the text from each start."""
-    end = text.rfind(">") + 1
-    return pattern.sub(repl, text[:end]) + text[end:]
-
-
-def _drop_style_script(text: str) -> str:
-    """STYLE_RE.sub(" ", text) without rescanning to the end from each opener that has no closer. The closer is a
-    backreference, so openers whose text lowercases the same close the same way: once one finds no closer after it,
-    no later one will."""
-    out, pos, dead = [], 0, set()
-    for m in STYLE_OPEN_RE.finditer(text):
-        key = m.group(1).lower()
-        if m.start() < pos or key in dead:
-            continue
-        found = STYLE_RE.match(text, m.start())
-        if found is None:
-            dead.add(key)
-            continue
-        out += [text[pos:m.start()], " "]
-        pos = found.end()
-    return "".join(out) + text[pos:]
-
-
-def strip_html(value: str) -> str:
-    parts, last = [], 0
-    for start, end, _, _ in media_matches(value):
-        parts += [value[last:start], " "]
-        last = end
-    text = "".join(parts) + value[last:]
-    text = _drop_style_script(text)
-    text = _sub_tags(BLOCK_TAG_RE, "\n", text)
-    text = _sub_tags(ANY_TAG_RE, "", text)
-    text = html.unescape(text).replace("\xa0", " ")
-    lines = [re.sub(r"[ \t\r\f\v]+", " ", line).strip() for line in text.split("\n")]
-    return "\n".join(line for line in lines if line)
 
 
 def template_refs(fmt: str, fields: list[str], *, answer: bool = False) -> list[str]:
