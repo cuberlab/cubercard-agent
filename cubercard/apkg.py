@@ -28,7 +28,7 @@ import zstandard
 
 from . import fsrs
 from .api import CliError
-from .apkg_fields import extract_media, iter_media as _iter_media, media_matches as media_matches, strip_html
+from .apkg_fields import extract_media, iter_media as _iter_media, strip_html
 from .display import iter_preview_lines as iter_preview_lines, preview_lines as preview_lines, short_text
 from .manifest import (DECKS_FILE, KINDS, MAX_BLOCKS, MAX_CLOZE_INDEX, MAX_DECK_DEPTH, MAX_MEDIA_BYTES, MAX_TEXT_CHARS,
                        TEXT_TYPES, ClozeExpansionBudget, ManifestError, cloze_answers, cloze_indexes, cloze_plain,
@@ -346,13 +346,13 @@ def _block_key(b: dict):
     return tuple(sorted((k, json.dumps(v, ensure_ascii=False, sort_keys=True)) for k, v in b.items() if k != "autoplay"))
 
 
-def drop_front_repeats(back: list[dict], front: list[dict], *, keep_if_empty: bool = True) -> list[dict]:
+def drop_front_repeats(back: list[dict], front: list[dict]) -> list[dict]:
     """Anki's ``{{FrontSide}}`` repeats the front on the back. Cuber Card keeps the front on screen when
     the answer is shown, so a back block whose content is already on the front is left out (autoplay
     does not count). A back that would become empty is kept as is, so the card still imports."""
     seen = {_block_key(b) for b in front}
     kept = [b for b in back if _block_key(b) not in seen]
-    return kept or (back if keep_if_empty else [])
+    return kept or back
 
 
 def _cloze_extras(blocks: Iterable[dict], front: Iterable[dict] = ()) -> list[dict]:
@@ -541,18 +541,15 @@ class Converter:
         self.missing_media: set[str] = set()
         self.warnings: list[str] = []
         self.omitted_warnings = 0
-        self.omitted_media_warnings = 0
         self.home: dict[str, int | None] = {}  # external_key -> Anki deck id the card lives in
         self.checked: dict[str, str | None] = {}  # zip member -> why unusable (None = ok); names can share a member
         self.budget = DecodeBudget(MAX_MEDIA_CHECK_BYTES)
         self.cloze_budget = ClozeExpansionBudget()
         self.member_work: dict[str, int] = {}  # Verified cost of decoding each usable member once.
 
-    def warn(self, template: str, *values, media: bool = False) -> None:
+    def warn(self, template: str, *values) -> None:
         if len(self.warnings) >= 50:
             self.omitted_warnings += 1
-            if media:
-                self.omitted_media_warnings += 1
             return
         args = (short_text(v) if isinstance(v, str) else v for v in values)
         self.warnings.append(short_text(template.format(*args)))
@@ -582,7 +579,7 @@ class Converter:
                     raise ApkgError(self.checked[member])
             except (ManifestError, ApkgError) as error:
                 self.missing_media.add(name)
-                self.warn("dropped media {}: {}", name, str(error), media=True)
+                self.warn("dropped media {}: {}", name, str(error))
                 return None
         self.used_media[name] = self.col.media[name]
         block: dict[str, Any] = {"type": kind, "filename": "media/" + name}
@@ -834,8 +831,7 @@ def _convert_collection(col: Collection, path: str | Path, deck_id: str | None, 
             "manifest": {"batch_id": base_batch if single else f"{base_batch}:{leaf_id}", "deck_id": leaf_id, "cards": cards},
         })
     report = {"manifests": manifests, "manifest": manifests[0]["manifest"] if single else None, "decks": decks,
-              "plans": plans, "warnings": conv.warnings, "omitted_warnings": conv.omitted_warnings,
-              "omitted_media_warnings": conv.omitted_media_warnings, "missing_media": sorted(conv.missing_media),
+              "plans": plans, "warnings": conv.warnings, "omitted_warnings": conv.omitted_warnings, "missing_media": sorted(conv.missing_media),
               "media": sorted(conv.used_media), "collection": col.collection_name}
     if write:
         out = Path(out_dir)

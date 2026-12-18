@@ -309,7 +309,7 @@ def test_preview_counts_warnings_beyond_retention_limit(tmp_path, monkeypatch):
     _fail_member_read(monkeypatch, "0")
     report = apkg.convert(path, "french", tmp_path / "out", write=False)
     assert len(report["warnings"]) == 50
-    assert report["omitted_media_warnings"] == 2
+    assert report["omitted_warnings"] == 2
     assert apkg.preview_lines(report)[-1] == "… 2 more warnings"
 
 
