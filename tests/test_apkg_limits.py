@@ -435,3 +435,22 @@ def test_apkg_cloze_budget_includes_auxiliary_fields(tmp_path, monkeypatch):
         with pytest.raises(CliError, match="cloze cards exceed"):
             apkg.convert(path, "french", out, write=write)
     assert not out.exists()
+
+
+@pytest.mark.parametrize("write", [False, True])
+def test_cloze_charges_off_face_definition_before_normalizing(tmp_path, monkeypatch, write):
+    definition = "definition " * 200
+    monkeypatch.setattr(mf, "MAX_CLOZE_EXPANSION_BYTES", 12_000)
+    monkeypatch.setattr(fx, "CLOZE_EXTRA", definition)
+    mapping = {"note_types": {"Cloze": {"front": ["Text"], "back": ["Text"]}}}
+    strip_html = apkg.strip_html
+
+    def checked_strip_html(value):
+        assert value != definition, "over-budget definition reached normalization"
+        return strip_html(value)
+
+    monkeypatch.setattr(apkg, "strip_html", checked_strip_html)
+    out = tmp_path / "out"
+    with pytest.raises(CliError, match="cloze cards exceed"):
+        apkg.convert(fx.build(tmp_path), "french", out, mapping, write=write)
+    assert not out.exists()

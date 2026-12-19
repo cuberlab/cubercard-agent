@@ -718,7 +718,9 @@ class Converter:
         back_extra = _cloze_extras(back_fields, front_extra)
         definition = ""
         if plan.definition != name and plan.definition in plan.field_indexes:
-            definition = strip_html(note["fields"][plan.field_indexes[plan.definition]])
+            raw_definition = note["fields"][plan.field_indexes[plan.definition]]
+            face_work.charge({"value": raw_definition})
+            definition = strip_html(raw_definition)
         context = cloze_plain(text)
         out = []
         for n in indexes:
