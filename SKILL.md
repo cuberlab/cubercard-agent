@@ -24,7 +24,7 @@ description: >
 
 牌組是一棵樹，不是用名字裡的 `::` 分層：
 
-- 每個牌組有自己的 `parent`（沒有就是最上層），最多 5 層。名字只寫自己這一層，**不准含 `::`**（CLI 先擋，server 也回 400）。「English › Grace」= 建 `English`，再建 `Grace --parent english`。
+- 每個牌組有自己的 `parent`（沒有就是最上層），最多 5 層。名字只寫自己這一層，**不准含 `::`**（CLI 先擋，server 也回 400）。「English › Verbs」= 建 `English`，再建 `Verbs --parent english`。
 - 同一個上層底下不能有同名牌組。母牌組自己也可以有卡。
 - 牌組只由 agent 建（app 沒有建牌組功能）；使用者在 app 可以排序、改名、移動、刪牌組。
 - **每日新卡上限只管這個牌組自己的卡**，不蓋子牌組。複習母牌組時，子樹裡每個牌組各自依自己的上限出新卡再合起來；app 今日頁母牌組那列是子孫加總。要整棵一起改就加 `--apply-to-subdecks`。
@@ -32,11 +32,11 @@ description: >
 | 要做的事 | 指令 |
 |---|---|
 | 看樹（自己的卡數、含子牌組的卡數、每日新卡） | `cubercard decks tree` |
-| 建子牌組 | `cubercard decks create "Grace" --id grace --parent english` |
-| 改名 | `cubercard decks rename grace "Grace 2"` |
-| 移到別的上層／最上層（子牌組跟著走） | `cubercard decks move grace --to turkish`、`cubercard decks move grace --top-level` |
+| 建子牌組 | `cubercard decks create "Verbs" --id verbs --parent english` |
+| 改名 | `cubercard decks rename verbs "Verbs 2"` |
+| 移到別的上層／最上層（子牌組跟著走） | `cubercard decks move verbs --to turkish`、`cubercard decks move verbs --top-level` |
 | 每日新卡 | `cubercard decks set english --new-per-day 10`（加 `--apply-to-subdecks` 寫進所有子牌組） |
-| 把一張卡搬到別的牌組 | `cubercard cards move <card id> --to grace` |
+| 把一張卡搬到別的牌組 | `cubercard cards move <card id> --to verbs` |
 
 移動時目標不能是自己或自己的子孫（400 `invalid_parent`）。搬卡後 card id 不變；原本的 manifest 不要再送到舊牌組，否則舊牌組會多出一張新卡。
 
@@ -187,7 +187,7 @@ measure clip.mp3
 6. 每份 manifest 各跑一次 `cubercard create --manifest french-import/<manifest> --dry-run`，再正式 `create`。`create` 會**先依 manifest 旁的 `decks.json` 建缺的牌組，再建卡**：已存在的牌組跳過；名字或上層和 server 不同只印 `warning:`、不會改（照使用者意思用 `decks rename`／`decks move` 自己改）。第二份以後的 manifest 牌組都已存在，只建卡。
 7. 回讀：`cubercard decks tree` 確認樹與卡數；每個牌組 `cubercard cards list --deck <id> --all` 張數要等於預覽；抽幾張複習過的卡 `cards get`，確認 `history` 與 `state` 存在。
 
-牌組 id 規則：Anki 有自己 deck id 的牌組（葉，以及 Anki 有紀錄的中間層）用 `anki-<Anki deck id>`；Anki 沒有紀錄的中間層用 `anki-path-<完整路徑 A::B 的 SHA-256 前 12 hex>`。同一來源的 Anki deck id 會導出相同牌組 id。名字只存最後一段（`Grace`，不是 `English::Grace`）。Anki 篩選牌組（filtered deck）裡的卡算回原本的牌組。
+牌組 id 規則：Anki 有自己 deck id 的牌組（葉，以及 Anki 有紀錄的中間層）用 `anki-<Anki deck id>`；Anki 沒有紀錄的中間層用 `anki-path-<完整路徑 A::B 的 SHA-256 前 12 hex>`。同一來源的 Anki deck id 會導出相同牌組 id。名字只存最後一段（`Verbs`，不是 `English::Verbs`）。Anki 篩選牌組（filtered deck）裡的卡算回原本的牌組。
 
 要把整份 .apkg 全部放進一個既有牌組、不管 Anki 的樹時，改加 `--deck <id>`：只輸出一份 `manifest.json`、不寫 `decks.json`。輸出目錄已有 `decks.json` 時會在寫入前拒絕，改用新的 `--out`。
 

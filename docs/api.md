@@ -30,7 +30,7 @@ API key 不能打 `/v1/auth/*` 與 `/v1/api-keys`（回 403 `session_required`�
 
 ## 牌組
 
-牌組是一棵樹：每個牌組有 `parent_id`（null = 最上層），最多 5 層（最上層算第 1 層）。名字只存自己這一層，**不能含 `::`**（含就 400 `invalid_field`）；要「English › Grace」就建兩個牌組，Grace 的 `parent_id` 指向 English。同一個上層底下名字不可重複（409 `deck_name_taken`）。母牌組自己也可以有卡。牌組只由 agent 透過 API／CLI 建立，app 不提供建牌組。
+牌組是一棵樹：每個牌組有 `parent_id`（null = 最上層），最多 5 層（最上層算第 1 層）。名字只存自己這一層，**不能含 `::`**（含就 400 `invalid_field`）；要「English › Verbs」就建兩個牌組，Verbs 的 `parent_id` 指向 English。同一個上層底下名字不可重複（409 `deck_name_taken`）。母牌組自己也可以有卡。牌組只由 agent 透過 API／CLI 建立，app 不提供建牌組。
 
 | 端點 | 本文 | 回應 |
 |---|---|---|

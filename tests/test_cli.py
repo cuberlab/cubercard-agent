@@ -210,20 +210,20 @@ def test_cards_restore_deck_deleted_points_at_decks_restore(server, capsys):
 def test_cards_move_patches_deck_id(server, capsys):
     def handler(request):
         assert (request.method, request.url.path) == ("PATCH", "/v1/cards/c_1")
-        assert json.loads(request.content) == {"deck_id": "grace"}
-        return httpx.Response(200, json={"id": "c_1", "deck_id": "grace"})
+        assert json.loads(request.content) == {"deck_id": "verbs"}
+        return httpx.Response(200, json={"id": "c_1", "deck_id": "verbs"})
 
     server(handler)
-    assert cli.main(["cards", "move", "c_1", "--to", "grace"]) == 0
-    assert capsys.readouterr().out.strip() == "c_1: moved to deck grace"
+    assert cli.main(["cards", "move", "c_1", "--to", "verbs"]) == 0
+    assert capsys.readouterr().out.strip() == "c_1: moved to deck verbs"
 
 
 # ---------------------------------------------------------------- decks
 
 DECKS = [
     {"id": "english", "name": "English", "parent_id": None, "new_per_day": 20, "card_count": 27, "sort_order": 1},
-    {"id": "grace", "name": "Grace", "parent_id": "english", "new_per_day": 10, "card_count": 118, "sort_order": 0},
-    {"id": "kids", "name": "Kids", "parent_id": "grace", "new_per_day": 5, "card_count": 3, "sort_order": 0},
+    {"id": "verbs", "name": "Verbs", "parent_id": "english", "new_per_day": 10, "card_count": 118, "sort_order": 0},
+    {"id": "kids", "name": "Kids", "parent_id": "verbs", "new_per_day": 5, "card_count": 3, "sort_order": 0},
     {"id": "turkish", "name": "Turkish", "parent_id": None, "new_per_day": 15, "card_count": 9, "sort_order": 0},
 ]
 
@@ -233,7 +233,7 @@ def test_decks_list_shows_parent(server, capsys):
     assert cli.main(["decks"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].split() == ["deck", "name", "parent", "new/day", "cards"]
-    assert lines[2].split() == ["grace", "Grace", "english", "10", "118"]
+    assert lines[2].split() == ["verbs", "Verbs", "english", "10", "118"]
     assert cli.main(["decks", "--json", "list"]) == 0
     assert json.loads(capsys.readouterr().out)[1]["parent_id"] == "english"
     assert cli.main(["decks", "list", "--json"]) == 0
@@ -246,9 +246,9 @@ def test_decks_tree_indents_and_sums_subdecks(server, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].split() == ["name", "deck", "cards", "with", "subdecks", "new/day"]
     assert [line.split("  ")[0] for line in lines[1:3]] == ["Turkish", "English"]  # siblings by sort_order
-    assert lines[3].startswith("  Grace ") and lines[4].startswith("    Kids ")
+    assert lines[3].startswith("  Verbs ") and lines[4].startswith("    Kids ")
     assert lines[2].split() == ["English", "english", "27", "148", "20"]
-    assert lines[3].split() == ["Grace", "grace", "118", "121", "10"]
+    assert lines[3].split() == ["Verbs", "verbs", "118", "121", "10"]
     assert cli.main(["decks", "tree", "--json"]) == 0
     tree = json.loads(capsys.readouterr().out)
     assert [n["id"] for n in tree] == ["turkish", "english"]
@@ -257,29 +257,29 @@ def test_decks_tree_indents_and_sums_subdecks(server, capsys):
 
 def test_decks_create_with_parent(server, capsys):
     def handler(request):
-        assert json.loads(request.content) == {"name": "Grace", "id": "grace", "parent_id": "english", "new_per_day": 10}
-        return httpx.Response(201, json={"id": "grace", "name": "Grace", "parent_id": "english", "new_per_day": 10,
+        assert json.loads(request.content) == {"name": "Verbs", "id": "verbs", "parent_id": "english", "new_per_day": 10}
+        return httpx.Response(201, json={"id": "verbs", "name": "Verbs", "parent_id": "english", "new_per_day": 10,
                                          "card_count": 0, "sort_order": 0})
 
     server(handler)
-    assert cli.main(["decks", "create", "Grace", "--id", "grace", "--parent", "english", "--new-per-day", "10"]) == 0
-    assert capsys.readouterr().out.strip() == "created deck grace (Grace, new/day 10, under english)"
+    assert cli.main(["decks", "create", "Verbs", "--id", "verbs", "--parent", "english", "--new-per-day", "10"]) == 0
+    assert capsys.readouterr().out.strip() == "created deck verbs (Verbs, new/day 10, under english)"
 
 
 def test_deck_names_with_double_colon_are_rejected_locally(server, capsys):
     calls = server(lambda r: httpx.Response(500))
-    assert cli.main(["decks", "create", "English::Grace"]) == 2
-    assert cli.main(["decks", "rename", "grace", "English::Grace"]) == 2
+    assert cli.main(["decks", "create", "English::Verbs"]) == 2
+    assert cli.main(["decks", "rename", "verbs", "English::Verbs"]) == 2
     assert "cannot contain '::'" in capsys.readouterr().err and calls == []
 
 
 @pytest.mark.parametrize("argv, body, printed", [
-    (["decks", "move", "grace", "--top-level"], {"parent_id": None}, "deck grace (Grace): now at the top level"),
-    (["decks", "move", "grace", "--to", "root"], {"parent_id": "root"}, "deck grace (Grace): now under root"),
-    (["decks", "move", "grace", "--to", "turkish"], {"parent_id": "turkish"}, "deck grace (Grace): now under turkish"),
-    (["decks", "rename", "grace", "Grace 2"], {"name": "Grace 2"}, "deck grace: renamed to Grace 2"),
-    (["decks", "rename", "grace", "Grace\n2"], {"name": "Grace\n2"}, r"deck grace: renamed to Grace\u000a2"),
-    (["decks", "set", "grace", "--name", "A\u2028B"], {"name": "A\u2028B"}, r"name=A\u2028B"),
+    (["decks", "move", "verbs", "--top-level"], {"parent_id": None}, "deck verbs (Verbs): now at the top level"),
+    (["decks", "move", "verbs", "--to", "root"], {"parent_id": "root"}, "deck verbs (Verbs): now under root"),
+    (["decks", "move", "verbs", "--to", "turkish"], {"parent_id": "turkish"}, "deck verbs (Verbs): now under turkish"),
+    (["decks", "rename", "verbs", "Verbs 2"], {"name": "Verbs 2"}, "deck verbs: renamed to Verbs 2"),
+    (["decks", "rename", "verbs", "Verbs\n2"], {"name": "Verbs\n2"}, r"deck verbs: renamed to Verbs\u000a2"),
+    (["decks", "set", "verbs", "--name", "A\u2028B"], {"name": "A\u2028B"}, r"name=A\u2028B"),
     (["decks", "set", "english", "--new-per-day", "5", "--apply-to-subdecks"], {"new_per_day": 5, "apply_to_subdecks": True},
      "(new/day written to every subdeck too)"),
     (["decks", "set", "english", "--new-per-day", "5"], {"new_per_day": 5}, "new/day=5"),
@@ -288,7 +288,7 @@ def test_decks_patch(server, capsys, argv, body, printed):
     def handler(request):
         assert (request.method, request.url.path) == ("PATCH", f"/v1/decks/{argv[2]}")
         assert json.loads(request.content) == body
-        deck = {"id": argv[2], "name": body.get("name", "Grace"), "parent_id": body.get("parent_id"),
+        deck = {"id": argv[2], "name": body.get("name", "Verbs"), "parent_id": body.get("parent_id"),
                 "new_per_day": body.get("new_per_day", 10), "card_count": 1}
         return httpx.Response(200, json=deck)
 
@@ -322,14 +322,14 @@ def test_decks_delete_trash_and_purge(server, capsys):
     assert [c.url.params.get("purge") for c in calls] == [None, "1"]
 
 
-@pytest.mark.parametrize("name, shown", [("Grace (2)", "Grace (2)"), ("Grace\r2", r"Grace\u000d2")])
+@pytest.mark.parametrize("name, shown", [("Verbs (2)", "Verbs (2)"), ("Verbs\r2", r"Verbs\u000d2")])
 def test_decks_restore_warns_when_back_at_top_level(server, capsys, name, shown):
-    calls = server(lambda r: httpx.Response(200, json={"id": "grace", "name": name, "restored_to_root": True}))
-    assert cli.main(["decks", "restore", "grace"]) == 0
+    calls = server(lambda r: httpx.Response(200, json={"id": "verbs", "name": name, "restored_to_root": True}))
+    assert cli.main(["decks", "restore", "verbs"]) == 0
     captured = capsys.readouterr()
-    assert captured.out.strip() == f"deck grace ({shown}): restored with its subdecks and cards"
+    assert captured.out.strip() == f"deck verbs ({shown}): restored with its subdecks and cards"
     assert "now at the top level" in captured.err
-    assert [(c.method, c.url.path) for c in calls] == [("POST", "/v1/decks/grace/restore")]
+    assert [(c.method, c.url.path) for c in calls] == [("POST", "/v1/decks/verbs/restore")]
 
 
 # ---------------------------------------------------------------- trash
@@ -398,7 +398,7 @@ def _import_dir(tmp_path, decks_json, deck_id="anki-10"):
 
 
 TREE_JSON = [{"id": "anki-path-0123456789ab", "name": "English", "parent": None},
-             {"id": "anki-12", "name": "Grace", "parent": "anki-path-0123456789ab"},
+             {"id": "anki-12", "name": "Verbs", "parent": "anki-path-0123456789ab"},
              {"id": "anki-10", "name": "Kids", "parent": "anki-12"}]
 
 
@@ -410,7 +410,7 @@ def test_create_makes_missing_decks_top_down_then_cards_and_is_idempotent(server
     assert cli.main(["create", "--manifest", str(folder / "manifest.json")]) == 0
     out = capsys.readouterr().out
     posts = [json.loads(c.content) for c in calls if c.method == "POST" and c.url.path == "/v1/decks"]
-    assert posts == [{"name": "Grace", "id": "anki-12", "parent_id": "anki-path-0123456789ab"},
+    assert posts == [{"name": "Verbs", "id": "anki-12", "parent_id": "anki-path-0123456789ab"},
                      {"name": "Kids", "id": "anki-10", "parent_id": "anki-12"}]
     assert "decks: 2 created, 1 already exist" in out and "done: created 1" in out
     paths = [c.url.path for c in calls]
@@ -427,7 +427,7 @@ def test_create_warns_on_name_or_parent_mismatch_without_changing(server, tmp_pa
     folder = _import_dir(tmp_path, TREE_JSON)
     handler, _ = _deck_server([
         {"id": "anki-path-0123456789ab", "name": "🇬🇧 English", "parent_id": None, "new_per_day": 20, "card_count": 0},
-        {"id": "anki-12", "name": "Grace", "parent_id": None, "new_per_day": 20, "card_count": 0},
+        {"id": "anki-12", "name": "Verbs", "parent_id": None, "new_per_day": 20, "card_count": 0},
         {"id": "anki-10", "name": "Kids", "parent_id": "anki-12", "new_per_day": 20, "card_count": 0}])
     calls = server(handler)
     assert cli.main(["create", "--manifest", str(folder / "manifest.json")]) == 0

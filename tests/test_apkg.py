@@ -104,8 +104,8 @@ def _sha12(path):
     return hashlib.sha256(path.encode()).hexdigest()[:12]
 
 
-# Grace has an Anki deck, English has one and its own cards, Languages has no Anki deck row.
-TREE = {10: "Languages::English::Grace", 12: "Languages::English"}
+# Verbs has an Anki deck, English has one and its own cards, Languages has no Anki deck row.
+TREE = {10: "Languages::English::Verbs", 12: "Languages::English"}
 TREE_CARDS: dict[int, int | tuple[int, int]] = {3001: 10, 3002: 12, 3003: 12}
 
 
@@ -118,17 +118,17 @@ def test_three_level_tree_becomes_decks_json_and_one_manifest_per_deck(tmp_path,
     decks = json.loads((out / "decks.json").read_text())
     assert decks == [{"id": top, "name": "Languages", "parent": None},
                      {"id": "anki-12", "name": "English", "parent": top},
-                     {"id": "anki-10", "name": "Grace", "parent": "anki-12"}]
+                     {"id": "anki-10", "name": "Verbs", "parent": "anki-12"}]
     assert mf.load_decks(out / "decks.json") == decks
     assert not (out / "manifest.json").exists()
     english = json.loads((out / "manifest-anki-12.json").read_text())
-    grace = json.loads((out / "manifest-anki-10.json").read_text())
-    assert english["deck_id"] == "anki-12" and grace["deck_id"] == "anki-10"
-    assert [c["external_key"] for c in grace["cards"]] == [f"anki:{fx.BASIC_NID}:0"]
+    verbs = json.loads((out / "manifest-anki-10.json").read_text())
+    assert english["deck_id"] == "anki-12" and verbs["deck_id"] == "anki-10"
+    assert [c["external_key"] for c in verbs["cards"]] == [f"anki:{fx.BASIC_NID}:0"]
     assert {c["external_key"] for c in english["cards"]} == {f"anki:{fx.CLOZE_NID}:c1", f"anki:{fx.CLOZE_NID}:c2"}
     base = english["batch_id"].rsplit(":", 1)[0]
-    assert english["batch_id"] == f"{base}:anki-12" and grace["batch_id"] == f"{base}:anki-10"
-    assert grace["cards"][0]["source"] == "Anki: Languages::English::Grace"
+    assert english["batch_id"] == f"{base}:anki-12" and verbs["batch_id"] == f"{base}:anki-10"
+    assert verbs["cards"][0]["source"] == "Anki: Languages::English::Verbs"
     assert report["manifest"] is None and len(report["manifests"]) == 2
     for name in ("manifest-anki-12.json", "manifest-anki-10.json"):
         mf.prepare(json.loads((out / name).read_text()), out)  # media/ is shared next to both manifests
@@ -200,7 +200,7 @@ def test_cli_preview_prints_deck_tree_and_writes_nothing(tmp_path, capsys):
     text = capsys.readouterr().out
     top = "anki-path-" + _sha12("Languages")
     assert "deck tree (decks.json, 3 decks, 2 with cards):" in text
-    assert f"\n  Languages  [{top}]\n    English  [anki-12]  cards=2\n      Grace  [anki-10]  cards=1\n" in text
+    assert f"\n  Languages  [{top}]\n    English  [anki-12]  cards=2\n      Verbs  [anki-10]  cards=1\n" in text
     assert "total cards: 3" in text
     assert not (tmp_path / "o").exists()
 

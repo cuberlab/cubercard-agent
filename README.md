@@ -58,13 +58,13 @@ cubercard status
 cubercard decks                                   # 平的列表，含 parent（同 decks list；--json 原始資料）
 cubercard decks tree                              # 樹狀縮排：自己的卡數、含子牌組的卡數、每日新卡
 cubercard decks create "🇬🇧 English" --id english
-cubercard decks create "Grace" --id grace --parent english --new-per-day 15
-cubercard decks rename grace "Grace 2"
-cubercard decks move grace --to turkish           # 子牌組跟著走；移到最上層用 --top-level
+cubercard decks create "Verbs" --id verbs --parent english --new-per-day 15
+cubercard decks rename verbs "Verbs 2"
+cubercard decks move verbs --to turkish           # 子牌組跟著走；移到最上層用 --top-level
 cubercard decks set english --new-per-day 10 --apply-to-subdecks
-cubercard decks delete grace                      # 牌組＋子牌組＋所有卡進垃圾桶，7 天內可復原
-cubercard decks restore grace
-cubercard decks delete grace --purge              # 永久刪除，無法復原
+cubercard decks delete verbs                      # 牌組＋子牌組＋所有卡進垃圾桶，7 天內可復原
+cubercard decks restore verbs
+cubercard decks delete verbs --purge              # 永久刪除，無法復原
 ```
 
 ### `create`：依 manifest 建卡
@@ -91,7 +91,7 @@ cubercard cards get c_0123456789abcdef0123456789abcdef
 cubercard cards update c_0123… --manifest-card fix.json --media-dir clips/
 cubercard cards suspend c_0123… --reason too_easy   # too_easy | too_hard | not_interested | agent | import
 cubercard cards unsuspend c_0123…
-cubercard cards move c_0123… --to grace             # 搬到別的牌組，card id 不變
+cubercard cards move c_0123… --to verbs             # 搬到別的牌組，card id 不變
 cubercard cards delete c_0123…                      # 進垃圾桶，7 天內可復原
 cubercard cards restore c_0123…
 cubercard cards delete c_0123… --purge              # 永久刪除，進度與複習紀錄一起刪，無法復原
